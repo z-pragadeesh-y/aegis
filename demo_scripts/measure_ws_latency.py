@@ -1,9 +1,13 @@
 import asyncio
+import os
 import time
 import json
 import httpx
 import websockets
 from datetime import datetime, timezone
+from dotenv import load_dotenv
+
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
 
 async def test():
     inc_id = f"ws-latency-{int(time.time())}"
@@ -17,7 +21,8 @@ async def test():
         }
         
         async with httpx.AsyncClient() as client:
-            post_task = asyncio.create_task(client.post("http://127.0.0.1:8002/incidents", json=req, timeout=20.0))
+            auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
+            post_task = asyncio.create_task(client.post("http://127.0.0.1:8002/incidents", json=req, headers=auth_headers, timeout=20.0))
             
             # Recv next WS log message pushed from backend log_event()
             t_recv_start = time.time()

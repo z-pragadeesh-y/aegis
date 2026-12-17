@@ -25,6 +25,7 @@ GEMINI_API_KEY=AIza...
 QDRANT_URL=http://localhost:6333
 SQLITE_DB_PATH=./audit_log/aegis_audit.db
 AEGIS_APPROVAL_KEY=your_local_approval_key_here
+AEGIS_SANDBOX_MODE=docker
 ```
 
 Ensure Python virtual environment is activated:

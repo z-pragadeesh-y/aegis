@@ -84,37 +84,39 @@ def run_simulation_tests():
                     assert len(all_actions) == 13, f"Expected 13 actions in rules.yaml, got {all_actions}"
 
                     checked_pairs = 0
-                    for fault_name, injector in fault_injectors.items():
-                        expected_good = EXPECTED_FIXES[fault_name]
-                        for action_type in all_actions:
-                            inc_id = f"sim-{fault_name}-{action_type}"
-                            injector(inc_id)
-                            before = stub_metrics.read_state(inc_id)
-                            assert before["fault"] == fault_name
-                            assert before["status"] == "degraded"
+                    with patch.dict(os.environ, {"AEGIS_SANDBOX_MODE": "host"}):
+                        for fault_name, injector in fault_injectors.items():
+                            expected_good = EXPECTED_FIXES[fault_name]
+                            for action_type in all_actions:
+                                inc_id = f"sim-{fault_name}-{action_type}"
+                                injector(inc_id)
+                                before = stub_metrics.read_state(inc_id)
+                                assert before["fault"] == fault_name
+                                assert before["status"] == "degraded"
 
-                            res = executor.execute_action_in_sandbox(action_type, incident_id=inc_id)
-                            assert res["success"] is True
-                            after = stub_metrics.read_state(inc_id)
+                                res = executor.execute_action_in_sandbox(action_type, incident_id=inc_id)
+                                assert res["success"] is True
+                                assert res["mode"] == "host"
+                                after = stub_metrics.read_state(inc_id)
 
-                            if action_type in expected_good:
-                                assert after["status"] == "healthy", (
-                                    f"Expected healthy for ({fault_name}, {action_type}), got {after}"
-                                )
-                                assert after["fault"] is None
-                                assert after["log_lines"] == stub_metrics.HEALTHY_LOG_LINES
-                                assert after["cpu_percent"] == 15.0
-                                assert after["memory_percent"] == 25.0
-                                assert after["error_rate"] == 0.01
-                                assert after["response_time_ms"] == 120.0
-                                assert after["active_connections"] == 150
-                                assert after["connectivity"] is True
-                                assert after["instance_serving"] is True
-                            else:
-                                assert after == before, (
-                                    f"Non-matching pair ({fault_name}, {action_type}) mutated state: {before} -> {after}"
-                                )
-                            checked_pairs += 1
+                                if action_type in expected_good:
+                                    assert after["status"] == "healthy", (
+                                        f"Expected healthy for ({fault_name}, {action_type}), got {after}"
+                                    )
+                                    assert after["fault"] is None
+                                    assert after["log_lines"] == stub_metrics.HEALTHY_LOG_LINES
+                                    assert after["cpu_percent"] == 15.0
+                                    assert after["memory_percent"] == 25.0
+                                    assert after["error_rate"] == 0.01
+                                    assert after["response_time_ms"] == 120.0
+                                    assert after["active_connections"] == 150
+                                    assert after["connectivity"] is True
+                                    assert after["instance_serving"] is True
+                                else:
+                                    assert after == before, (
+                                        f"Non-matching pair ({fault_name}, {action_type}) mutated state: {before} -> {after}"
+                                    )
+                                checked_pairs += 1
 
                     # Verify container entrypoint main() uses same single function
                     with (

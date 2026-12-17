@@ -36,6 +36,7 @@ def wait_for_incident_data(client: TestClient, incident_id: str, check_fn, timeo
 def run_phase2_tests():
     print("=== Aegis Phase 2 Test Suite ===")
     client = TestClient(orch_main.app)
+    auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
     passed = 0
     total = 5
     ts = int(time.time())
@@ -62,7 +63,7 @@ def run_phase2_tests():
                 "description": f"Routine metric health check {ts}",
                 "desired_action_type": "read_metrics"
             }
-            client.post("/incidents", json=req)
+            client.post("/incidents", json=req, headers=auth_headers)
             data = wait_for_incident_data(client, auto_inc_id, lambda d: d.get("status") in ("done", "failed"), timeout=60.0)
             print(f"Final Status: {data.get('status')}")
             
@@ -97,11 +98,10 @@ def run_phase2_tests():
                 "description": f"Database connection pool exhaustion {ts}",
                 "desired_action_type": "restart_service"
             }
-            client.post("/incidents", json=req)
+            client.post("/incidents", json=req, headers=auth_headers)
             data = wait_for_incident_data(client, risky_inc_id, lambda d: d.get("status") in ("awaiting_approval", "failed"), timeout=60.0)
             inc_id = data.get("incident_id")
             status = data.get("status")
-            auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
             
             print(f"Initial Status: {status}")
 

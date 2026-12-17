@@ -1,16 +1,18 @@
 import os
 import json
 import hmac
+import threading
 import sqlite3
 import uuid
+import yaml
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 from fastapi import FastAPI, Header, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-from policy_gateway.expression_evaluator import evaluate_condition
+from policy_gateway.expression_evaluator import evaluate_condition, validate_condition
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 env_path = os.path.join(ROOT_DIR, ".env")
@@ -25,8 +27,11 @@ else:
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 
 APPROVAL_TOKEN_TTL_SECONDS = 120
+RULES_FILE_PATH = os.path.join(os.path.dirname(__file__), "rules.yaml")
+ALLOWED_VERDICTS = {"auto-approve", "needs-approval", "deny"}
 
 pending_tokens: Dict[str, Dict[str, Any]] = {}
+tokens_lock = threading.Lock()
 
 def require_aegis_key(
     x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
@@ -60,31 +65,41 @@ def init_db():
 
 init_db()
 
-def load_rules():
-    rules_file = os.path.join(os.path.dirname(__file__), "rules.yaml")
-    rules = []
-    if not os.path.exists(rules_file):
-        return rules
-    current_rule = None
-    with open(rules_file, "r", encoding="utf-8") as f:
-        for line in f:
-            line_str = line.strip()
-            if line_str.startswith("- id:") or line_str.startswith("id:"):
-                if current_rule:
-                    rules.append(current_rule)
-                rule_id = line_str.split("id:", 1)[1].strip().strip('"').strip("'")
-                current_rule = {"id": rule_id}
-            elif line_str.startswith("condition:") and current_rule is not None:
-                cond = line_str.split("condition:", 1)[1].strip()
-                if (cond.startswith("'") and cond.endswith("'")) or (cond.startswith('"') and cond.endswith('"')):
-                    cond = cond[1:-1]
-                current_rule["condition"] = cond
-            elif line_str.startswith("verdict:") and current_rule is not None:
-                verdict = line_str.split("verdict:", 1)[1].strip().strip('"').strip("'")
-                current_rule["verdict"] = verdict
-        if current_rule:
-            rules.append(current_rule)
-    return rules
+def load_rules(rules_file: Optional[str] = None) -> List[Dict[str, str]]:
+    target = rules_file or RULES_FILE_PATH
+    if not os.path.exists(target):
+        raise ValueError(f"Policy rules file not found: {target}")
+
+    with open(target, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+
+    if not isinstance(data, dict) or not isinstance(data.get("rules"), list) or not data["rules"]:
+        raise ValueError(f"Invalid rules structure in {target}: expected non-empty 'rules' list")
+
+    validated_rules: List[Dict[str, str]] = []
+    seen_ids = set()
+    for idx, item in enumerate(data["rules"]):
+        if not isinstance(item, dict):
+            raise ValueError(f"Rule #{idx} in {target} must be a mapping")
+        rule_id = item.get("id")
+        cond = item.get("condition")
+        verdict = item.get("verdict")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValueError(f"Rule #{idx} missing valid string 'id'")
+        rule_id = rule_id.strip()
+        if rule_id in seen_ids:
+            raise ValueError(f"Duplicate rule id '{rule_id}' in {target}")
+        seen_ids.add(rule_id)
+
+        if not isinstance(cond, str) or not cond.strip():
+            raise ValueError(f"Rule '{rule_id}' missing valid string 'condition'")
+        validate_condition(cond)
+
+        if not isinstance(verdict, str) or verdict not in ALLOWED_VERDICTS:
+            raise ValueError(f"Rule '{rule_id}' has invalid verdict '{verdict}' (expected one of {sorted(ALLOWED_VERDICTS)})")
+
+        validated_rules.append({"id": rule_id, "condition": cond, "verdict": verdict})
+    return validated_rules
 
 RULES = load_rules()
 
@@ -110,6 +125,11 @@ def insert_audit_log(
         conn.commit()
 
 app = FastAPI(title="Aegis Policy Gateway")
+
+@app.on_event("startup")
+def validate_rules_on_startup():
+    global RULES
+    RULES = load_rules()
 
 app.add_middleware(
     CORSMiddleware,
@@ -143,6 +163,7 @@ def evaluate_action(req: EvaluateRequest):
     }
     
     matched_rule = None
+    eval_error_rule = None
     for rule in RULES:
         condition_str = rule.get("condition", "")
         try:
@@ -150,9 +171,13 @@ def evaluate_action(req: EvaluateRequest):
                 matched_rule = rule
                 break
         except Exception:
-            continue
-            
-    if matched_rule:
+            eval_error_rule = rule.get("id", "unknown")
+            break
+
+    if eval_error_rule is not None:
+        verdict = "deny"
+        deciding_rule = f"rule-eval-error:{eval_error_rule}"
+    elif matched_rule:
         verdict = matched_rule["verdict"]
         deciding_rule = matched_rule["id"]
     else:
@@ -167,12 +192,13 @@ def evaluate_action(req: EvaluateRequest):
         expires_at = now + timedelta(seconds=APPROVAL_TOKEN_TTL_SECONDS)
         expires_at_iso = expires_at.isoformat()
         
-        pending_tokens[token] = {
-            "action_type": req.action_type,
-            "payload": req.payload,
-            "deciding_rule": deciding_rule,
-            "expires_at": expires_at
-        }
+        with tokens_lock:
+            pending_tokens[token] = {
+                "action_type": req.action_type,
+                "payload": req.payload,
+                "deciding_rule": deciding_rule,
+                "expires_at": expires_at
+            }
         
         insert_audit_log(
             action_type=req.action_type,
@@ -208,10 +234,10 @@ def evaluate_action(req: EvaluateRequest):
 
 @app.post("/confirm/{token}", response_model=ConfirmResponse)
 def confirm_action(token: str, _: str = Depends(require_aegis_key)):
-    if token not in pending_tokens:
+    with tokens_lock:
+        info = pending_tokens.pop(token, None)
+    if info is None:
         return ConfirmResponse(result="not_found")
-        
-    info = pending_tokens.pop(token)
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     

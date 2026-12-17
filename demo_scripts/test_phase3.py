@@ -63,7 +63,7 @@ def run_phase3_tests():
                 "description": f"Routine metric health check {ts}",
                 "desired_action_type": "read_metrics"
             }
-            resp = client.post("/incidents", json=req)
+            resp = client.post("/incidents", json=req, headers=auth_headers)
             
             # Wait for pipeline completion to 'done'
             data = wait_for_incident_data(client, inc_id_1, lambda d: d.get("status") in ("done", "failed"), timeout=60.0)
@@ -93,7 +93,7 @@ def run_phase3_tests():
                 "description": f"Critical memory leak on checkout service requiring fresh full reasoning {ts}",
                 "desired_action_type": "restart_service"
             }
-            resp = client.post("/incidents", json=req)
+            resp = client.post("/incidents", json=req, headers=auth_headers)
             
             data = wait_for_incident_data(client, inc_id_2, lambda d: d.get("status") in ("awaiting_approval", "failed"), timeout=60.0)
             inc_id = data.get("incident_id")
@@ -137,7 +137,7 @@ def run_phase3_tests():
                     "description": f"Test policy gateway unreachable error handling {ts}",
                     "desired_action_type": "read_metrics"
                 }
-                resp = client.post("/incidents", json=req)
+                resp = client.post("/incidents", json=req, headers=auth_headers)
                 data = wait_for_incident_data(client, inc_id_3, lambda d: d.get("status") == "failed", timeout=30.0)
                 status = data.get("status")
                 event_log = data.get("event_log", [])
@@ -164,7 +164,7 @@ def run_phase3_tests():
                     "description": f"Test docker sandbox failure handling {ts}",
                     "desired_action_type": "read_metrics"
                 }
-                resp = client.post("/incidents", json=req)
+                resp = client.post("/incidents", json=req, headers=auth_headers)
                 data = wait_for_incident_data(client, inc_id_4, lambda d: d.get("status") == "failed", timeout=30.0)
                 status = data.get("status")
                 event_log = data.get("event_log", [])
@@ -224,7 +224,7 @@ def run_phase3_tests():
             
             # 1. Start incident-alpha and resolve to healthy
             req_a = {"incident_id": inc_a, "description": f"Critical memory leak on alpha service {ts}", "desired_action_type": "restart_service"}
-            resp_a = client.post("/incidents", json=req_a)
+            resp_a = client.post("/incidents", json=req_a, headers=auth_headers)
             data_a = wait_for_incident_data(client, inc_a, lambda d: d.get("status") == "awaiting_approval", timeout=60.0)
             confirm_a = client.post(f"/incidents/{inc_a}/confirm", headers=auth_headers)
             wait_for_incident_data(client, inc_a, lambda d: d.get("status") == "done", timeout=60.0)
@@ -234,7 +234,7 @@ def run_phase3_tests():
 
             # 2. Immediately start incident-beta
             req_b = {"incident_id": inc_b, "description": f"Critical high CPU on beta service {ts}", "desired_action_type": "restart_service"}
-            resp_b = client.post("/incidents", json=req_b)
+            resp_b = client.post("/incidents", json=req_b, headers=auth_headers)
             data_b = wait_for_incident_data(client, inc_b, lambda d: d.get("metrics") is not None, timeout=60.0)
 
             # Ensure incident-beta state is initialized in state.json
@@ -265,7 +265,7 @@ def run_phase3_tests():
             reset_state(unique_inc_id)
             
             req = {"incident_id": unique_inc_id, "description": f"Concurrency status test {ts}", "desired_action_type": "restart_service"}
-            resp = client.post("/incidents", json=req)
+            resp = client.post("/incidents", json=req, headers=auth_headers)
             data = resp.json()
             inc_id = data.get("incident_id")
 

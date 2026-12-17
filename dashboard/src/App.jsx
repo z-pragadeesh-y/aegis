@@ -223,7 +223,10 @@ function App() {
       }
       const res = await fetch(`${ORCH_API}/incidents`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Aegis-Key': approvalKey
+        },
         body: JSON.stringify(incidentPayload)
       })
 

@@ -4,7 +4,8 @@ import copy
 from typing import Dict, Any, Optional
 from filelock import FileLock
 
-STATE_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+RUNTIME_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runtime")
+STATE_FILE_PATH = os.path.join(RUNTIME_DIR, "state.json")
 LOCK_FILE_PATH = STATE_FILE_PATH + ".lock"
 
 HEALTHY_LOG_LINES = [
@@ -62,6 +63,7 @@ def load_all_states() -> Dict[str, Dict[str, Any]]:
 
 def save_all_states(all_states: Dict[str, Dict[str, Any]]):
     """Saves all incident states dictionary to state.json."""
+    os.makedirs(os.path.dirname(STATE_FILE_PATH), exist_ok=True)
     with open(STATE_FILE_PATH, "w", encoding="utf-8") as f:
         json.dump(all_states, f, indent=2)
 
@@ -71,6 +73,7 @@ def reset_state(incident_id: Optional[str] = None, healthy: bool = False) -> Dic
     or HEALTHY_BASELINE_STATE if healthy=True.
     Protected by filelock across processes.
     """
+    os.makedirs(os.path.dirname(LOCK_FILE_PATH), exist_ok=True)
     target = HEALTHY_BASELINE_STATE if healthy else BASELINE_DEGRADED_STATE
     with FileLock(LOCK_FILE_PATH, timeout=10.0):
         all_states = load_all_states()
@@ -90,6 +93,7 @@ def read_state(incident_id: str = "default") -> Dict[str, Any]:
     Ensures backward compatibility by supplying default values for new fields if missing.
     Protected by filelock across processes.
     """
+    os.makedirs(os.path.dirname(LOCK_FILE_PATH), exist_ok=True)
     with FileLock(LOCK_FILE_PATH, timeout=10.0):
         all_states = load_all_states()
         if incident_id not in all_states or not isinstance(all_states[incident_id], dict) or "cpu_percent" not in all_states[incident_id]:
@@ -114,6 +118,7 @@ def write_state(incident_id: str, new_state: dict):
     Overwrites specified incident's state inside state.json.
     Protected by filelock across processes.
     """
+    os.makedirs(os.path.dirname(LOCK_FILE_PATH), exist_ok=True)
     with FileLock(LOCK_FILE_PATH, timeout=10.0):
         all_states = load_all_states()
         all_states[incident_id] = copy.deepcopy(new_state)

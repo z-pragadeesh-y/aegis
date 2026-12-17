@@ -103,15 +103,26 @@ def _eval_node(node: ast.AST, context: dict):
     else:
         raise ExpressionSecurityError(f"Unhandled AST node type: {type(node).__name__}")
 
+def validate_condition(condition_str: str) -> ast.Expression:
+    """
+    Parses and validates a rule condition string against the AST whitelist.
+    Raises ExpressionSecurityError on syntax errors or disallowed AST nodes.
+    """
+    if not isinstance(condition_str, str) or not condition_str.strip():
+        raise ExpressionSecurityError("Condition must be a non-empty string")
+    try:
+        tree = ast.parse(condition_str, mode='eval')
+    except SyntaxError as e:
+        raise ExpressionSecurityError(f"Syntax error in condition '{condition_str}': {e}")
+
+    validate_ast(tree)
+    return tree
+
+
 def evaluate_condition(condition_str: str, context: dict) -> bool:
     """
     Parses, validates, and evaluates a rule condition string against context.
     Raises ExpressionSecurityError if condition contains unwhitelisted AST constructs.
     """
-    try:
-        tree = ast.parse(condition_str, mode='eval')
-    except SyntaxError as e:
-        raise ExpressionSecurityError(f"Syntax error in condition '{condition_str}': {e}")
-    
-    validate_ast(tree)
+    tree = validate_condition(condition_str)
     return bool(_eval_node(tree, context))

@@ -50,7 +50,7 @@ def run_single_rehearsal_pass(run_index: int):
 
     counters_a_before = client.get("/llm-call-counters").json()
     with patch("memory_engine.memory.recall", return_value=None), patch("orchestrator.main.memory_recall", return_value=None):
-        client.post("/incidents", json=req_1)
+        client.post("/incidents", json=req_1, headers=auth_headers)
 
         # Wait for awaiting_approval state
         poll_start = time.time()
@@ -116,7 +116,7 @@ def run_single_rehearsal_pass(run_index: int):
 
     # Fetch baseline LLM call counts
     counters_before = client.get("/llm-call-counters").json()
-    client.post("/incidents", json=req_2)
+    client.post("/incidents", json=req_2, headers=auth_headers)
 
     # Wait for awaiting_approval state
     poll_fast = time.time()
@@ -160,7 +160,7 @@ def run_single_rehearsal_pass(run_index: int):
         "description": f"High response time latency injection on payment gateway {ts}",
         "desired_action_type": "reroute_traffic"
     }
-    client.post("/incidents", json=req_3)
+    client.post("/incidents", json=req_3, headers=auth_headers)
     poll_stretch = time.time()
     stretch_state = None
     while time.time() - poll_stretch < 45.0:

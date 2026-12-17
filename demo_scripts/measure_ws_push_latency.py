@@ -1,9 +1,13 @@
 import asyncio
 import json
+import os
 import time
 import httpx
 import websockets
 from datetime import datetime, timezone
+from dotenv import load_dotenv
+
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
 
 async def measure_ws_push_latency():
     inc_id = f"inc-push-test-{int(time.time())}"
@@ -23,7 +27,8 @@ async def measure_ws_push_latency():
         
         async with httpx.AsyncClient() as client:
             t_post_dispatch = time.time()
-            post_task = asyncio.create_task(client.post("http://127.0.0.1:8002/incidents", json=req, timeout=15.0))
+            auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
+            post_task = asyncio.create_task(client.post("http://127.0.0.1:8002/incidents", json=req, headers=auth_headers, timeout=15.0))
             
             # 3. MEASURE LATENCY THIRD (wait for the live-pushed "incident_updated" WebSocket event)
             ws_frame_raw = await ws.recv()

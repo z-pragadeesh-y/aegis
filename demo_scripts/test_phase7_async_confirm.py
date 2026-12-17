@@ -23,7 +23,7 @@ def test_async_confirm_latency():
         "description": f"Async confirm latency verification {ts}",
         "desired_action_type": "restart_service"
     }
-    client.post("/incidents", json=req)
+    client.post("/incidents", json=req, headers=auth_headers)
 
     # 2. Wait until incident reaches awaiting_approval
     start_poll = time.time()

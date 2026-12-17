@@ -5,9 +5,11 @@ import json
 import glob
 import shutil
 import httpx
+from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(os.path.join(ROOT_DIR, ".env"))
 VIDEO_DIR = os.path.join(ROOT_DIR, "demo_scripts", "video_scratch")
 OUTPUT_VIDEO_PATH = os.path.join(ROOT_DIR, "demo_scripts", "backup_recording.webm")
 
@@ -48,7 +50,8 @@ def record_full_sequence():
             "description": desc,
             "desired_action_type": "restart_service"
         }
-        resp = httpx.post("http://127.0.0.1:8002/incidents", json=req_1, timeout=10.0)
+        auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
+        resp = httpx.post("http://127.0.0.1:8002/incidents", json=req_1, headers=auth_headers, timeout=10.0)
         print(f"   -> Trigger response: {resp.status_code}")
 
         # Step 3: Wait for Approve button on UI
@@ -85,7 +88,7 @@ def record_full_sequence():
             "description": desc,
             "desired_action_type": "restart_service"
         }
-        httpx.post("http://127.0.0.1:8002/incidents", json=req_2, timeout=10.0)
+        httpx.post("http://127.0.0.1:8002/incidents", json=req_2, headers={"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}, timeout=10.0)
 
         # Select second incident in UI list
         print("7. Selecting Fast-Path Incident on Dashboard UI...")

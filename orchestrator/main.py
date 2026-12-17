@@ -56,6 +56,17 @@ class IncidentState(BaseModel):
 
 incidents_db: Dict[str, IncidentState] = {}
 approval_tokens: Dict[str, str] = {}
+incident_locks_guard = threading.Lock()
+incident_locks: Dict[str, threading.Lock] = {}
+
+
+def _get_incident_lock(incident_id: str) -> threading.Lock:
+    with incident_locks_guard:
+        lock = incident_locks.get(incident_id)
+        if lock is None:
+            lock = threading.Lock()
+            incident_locks[incident_id] = lock
+        return lock
 
 def require_aegis_key(
     x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
@@ -187,13 +198,14 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
 
     # 3. Call sandboxed executor
     exec_res = execute_action_in_sandbox(action_type, incident_id=state.incident_id)
+    sandbox_mode = exec_res.get("mode", (os.getenv("AEGIS_SANDBOX_MODE") or "docker").strip().lower())
     if not exec_res.get("success"):
         err_msg = exec_res.get("error", "Unknown sandbox error")
-        log_event(state, f"Sandboxed execution failed: {err_msg}")
+        log_event(state, f"Sandboxed execution failed (mode={sandbox_mode}): {err_msg}")
         state.status = IncidentStatus.failed
         return
 
-    log_event(state, "Sandboxed execution completed successfully (exit_code=0)")
+    log_event(state, f"Sandboxed execution completed successfully (mode={sandbox_mode}, exit_code=0)")
 
     # 4. Set status to verifying & invoke Verifier
     state.status = IncidentStatus.verifying
@@ -371,7 +383,7 @@ app.add_middleware(
 )
 
 @app.post("/incidents", response_model=IncidentState)
-async def create_incident(req: IncidentCreateRequest):
+async def create_incident(req: IncidentCreateRequest, _: str = Depends(require_aegis_key)):
     if req.incident_id in incidents_db:
         raise HTTPException(status_code=400, detail="Incident ID already exists")
 
@@ -399,43 +411,47 @@ def list_incidents():
 
 @app.post("/incidents/{incident_id}/confirm", response_model=IncidentState)
 def confirm_incident_approval(incident_id: str, aegis_key: str = Depends(require_aegis_key)):
-    if incident_id not in incidents_db:
-        raise HTTPException(status_code=404, detail="Incident not found")
+    with _get_incident_lock(incident_id):
+        if incident_id not in incidents_db:
+            raise HTTPException(status_code=404, detail="Incident not found")
 
-    state = incidents_db[incident_id]
-    if state.status != IncidentStatus.awaiting_approval:
-        raise HTTPException(status_code=400, detail=f"Incident is in '{state.status}' state, not 'awaiting_approval'")
+        state = incidents_db[incident_id]
+        if state.status != IncidentStatus.awaiting_approval:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Incident is in '{state.status}' state, not 'awaiting_approval'",
+            )
 
-    token = approval_tokens.get(incident_id)
-    if not token:
-        raise HTTPException(status_code=400, detail="No approval token found on incident")
+        token = approval_tokens.pop(incident_id, None)
+        if not token:
+            raise HTTPException(status_code=409, detail="No approval token found on incident")
 
-    log_event(state, "Sending approval confirmation to Policy Gateway")
-    try:
-        resp = httpx.post(
-            f"{GATEWAY_URL}/confirm/{token}",
-            headers={"X-Aegis-Key": aegis_key},
-            timeout=10.0,
-        )
-        resp.raise_for_status()
-        c_data = resp.json()
-        result = c_data.get("result")
-        approval_tokens.pop(incident_id, None)
+        state.status = IncidentStatus.executing_action
+        log_event(state, "Sending approval confirmation to Policy Gateway")
+        try:
+            resp = httpx.post(
+                f"{GATEWAY_URL}/confirm/{token}",
+                headers={"X-Aegis-Key": aegis_key},
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            c_data = resp.json()
+            result = c_data.get("result")
 
-        if result == "approved":
-            log_event(state, "Policy Gateway confirmed approval")
-            thread = threading.Thread(target=execute_remediation_and_verify, args=(state,))
-            thread.start()
-        elif result == "expired":
-            log_event(state, "Approval token has expired")
+            if result == "approved":
+                log_event(state, "Policy Gateway confirmed approval")
+                thread = threading.Thread(target=execute_remediation_and_verify, args=(state,))
+                thread.start()
+            elif result == "expired":
+                log_event(state, "Approval token has expired")
+                state.status = IncidentStatus.failed
+            else:
+                log_event(state, f"Approval confirmation returned '{result}'")
+                state.status = IncidentStatus.failed
+        except Exception as e:
+            log_event(state, f"Policy Gateway unreachable or error: {e}")
             state.status = IncidentStatus.failed
-        else:
-            log_event(state, f"Approval confirmation returned '{result}'")
-            state.status = IncidentStatus.failed
-    except Exception as e:
-        log_event(state, f"Policy Gateway unreachable or error: {e}")
-        state.status = IncidentStatus.failed
-    return state
+        return state
 
 @app.get("/llm-call-counters")
 def get_llm_call_counters():

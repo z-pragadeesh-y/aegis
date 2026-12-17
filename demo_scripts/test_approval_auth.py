@@ -263,6 +263,7 @@ def run_approval_auth_tests():
                                 "description": "CPU spike on checkout-api",
                                 "desired_action_type": "restart_service",
                             },
+                            headers=valid_hdrs,
                         )
                         assert create_resp.status_code == 200
 

@@ -9,7 +9,7 @@ build/
 .vscode/
 .idea/
 .DS_Store
-target_system/state.json
+target_system/runtime/
 memory_engine/qdrant_storage/
 audit_log/*.db
 demo_scripts/video_scratch/

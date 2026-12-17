@@ -75,7 +75,7 @@ def run_phase4_tests():
             "description": cold_desc,
             "desired_action_type": "restart_service"
         }
-        client.post("/incidents", json=req)
+        client.post("/incidents", json=req, headers=auth_headers)
         
         data = wait_for_incident_data(client, cold_inc_id, lambda d: d.get("status") in ("awaiting_approval", "failed"), timeout=60.0)
         init_status = data.get("status")
@@ -140,7 +140,7 @@ def run_phase4_tests():
             "description": cold_desc,
             "desired_action_type": "restart_service"
         }
-        client.post("/incidents", json=req)
+        client.post("/incidents", json=req, headers=auth_headers)
         
         data = wait_for_incident_data(client, repeat_inc_id, lambda d: d.get("status") in ("awaiting_approval", "failed"), timeout=60.0)
         init_status = data.get("status")
@@ -193,7 +193,7 @@ def run_phase4_tests():
             "description": different_desc,
             "desired_action_type": "restart_service"
         }
-        client.post("/incidents", json=req)
+        client.post("/incidents", json=req, headers=auth_headers)
         
         data = wait_for_incident_data(client, different_inc_id, lambda d: d.get("status") in ("awaiting_approval", "done", "failed"), timeout=60.0)
         event_log = data.get("event_log", [])
