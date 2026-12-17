@@ -101,14 +101,19 @@ def run_approval_auth_tests():
 
                     # Force host execution against temp_state even if docker package exists
                     def temp_sandbox_exec(action_type: str, incident_id: str = "default"):
-                        sandbox_exec.run_action_logic_on_state_file(action_type, temp_state, incident_id=incident_id)
+                        sandbox_exec.apply_action_to_state_file(
+                            action_type=action_type,
+                            state_file=temp_state,
+                            lock_file=temp_lock,
+                            incident_id=incident_id,
+                        )
                         return {"success": True, "exit_code": 0, "error": None}
 
                     fake_diag = DetectiveDiagnosis(root_cause="Simulated CPU spike", confidence=0.95)
                     fake_action = RemediatorAction(
-                        action_type="restart_service",
+                        action_type="throttle_process",
                         target="checkout-api",
-                        reasoning="Restart checkout-api safely",
+                        reasoning="Throttle runaway worker process safely",
                     )
                     fake_ver = VerifierResult(resolved=True, summary="Metrics healthy", confidence=0.98)
 

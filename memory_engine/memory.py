@@ -12,6 +12,44 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COLLECTION_NAME = "aegis_memories"
 VECTOR_SIZE = 384  # all-MiniLM-L6-v2 vector dimension
 
+CPU_HIGH_THRESHOLD = 70.0
+MEMORY_HIGH_THRESHOLD = 70.0
+ERROR_RATE_HIGH_THRESHOLD = 0.05
+RESPONSE_TIME_HIGH_THRESHOLD_MS = 500.0
+
+
+def build_symptom_key(metrics: Dict[str, Any]) -> str:
+    """
+    Builds a canonical symptom_key from telemetry metrics (without incident_id or fault name).
+    High/normal thresholds:
+      - cpu_percent >= 70.0 -> 'high' else 'normal'
+      - memory_percent >= 70.0 -> 'high' else 'normal'
+      - error_rate >= 0.05 -> 'high' else 'normal'
+      - response_time_ms >= 500.0 -> 'high' else 'normal'
+    Includes boolean connectivity, boolean instance_serving, and sorted log lines.
+    """
+    cpu_bucket = "high" if float(metrics.get("cpu_percent", 0.0)) >= CPU_HIGH_THRESHOLD else "normal"
+    mem_bucket = "high" if float(metrics.get("memory_percent", 0.0)) >= MEMORY_HIGH_THRESHOLD else "normal"
+    err_bucket = "high" if float(metrics.get("error_rate", 0.0)) >= ERROR_RATE_HIGH_THRESHOLD else "normal"
+    rt_bucket = "high" if float(metrics.get("response_time_ms", 0.0)) >= RESPONSE_TIME_HIGH_THRESHOLD_MS else "normal"
+    connectivity = bool(metrics.get("connectivity", True))
+    instance_serving = bool(metrics.get("instance_serving", True))
+    raw_logs = metrics.get("recent_log_lines")
+    if raw_logs is None:
+        raw_logs = metrics.get("log_lines") or []
+    sorted_logs = sorted(str(line) for line in raw_logs)
+
+    key_obj = {
+        "cpu": cpu_bucket,
+        "memory": mem_bucket,
+        "error_rate": err_bucket,
+        "response_time": rt_bucket,
+        "connectivity": connectivity,
+        "instance_serving": instance_serving,
+        "logs": sorted_logs,
+    }
+    return json.dumps(key_obj, sort_keys=True)
+
 _model_instance: Optional[SentenceTransformer] = None
 _qdrant_client_instance: Optional[QdrantClient] = None
 
@@ -71,18 +109,21 @@ def remember(
     fault_signature: str,
     action_taken: Dict[str, Any],
     outcome: str,
-    resolution_time_seconds: float
+    resolution_time_seconds: float,
+    metrics: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Embeds fault_signature and stores structured fact in Qdrant.
+    Embeds fault_signature and stores structured fact (including symptom_key) in Qdrant.
     """
     client = get_qdrant_client()
     vector = embed_text(fault_signature)
     point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{incident_id}_{datetime.now(timezone.utc).timestamp()}"))
+    symptom_key = build_symptom_key(metrics) if metrics is not None else None
 
     payload = {
         "incident_id": incident_id,
         "fault_signature": fault_signature,
+        "symptom_key": symptom_key,
         "action_taken": action_taken,
         "outcome": outcome,
         "resolution_time_seconds": float(resolution_time_seconds),
@@ -103,11 +144,20 @@ def remember(
 
     return {"point_id": point_id, "payload": payload}
 
-def recall(fault_signature: str, similarity_threshold: float = 0.80) -> Optional[Dict[str, Any]]:
+def recall(
+    fault_signature: str,
+    similarity_threshold: float = 0.80,
+    metrics: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
     """
-    Embeds fault_signature, queries Qdrant for closest memory above similarity_threshold.
-    CRITICAL SAFETY FILTER: Only returns memories with outcome == 'resolved' or 'success'.
+    Embeds fault_signature and queries Qdrant for a matching resolved memory.
+    Requires exact symptom_key match (old memories without a key are ignored),
+    similarity >= similarity_threshold, and outcome in ('resolved', 'success').
     """
+    if metrics is None:
+        return None
+
+    expected_symptom_key = build_symptom_key(metrics)
     client = get_qdrant_client()
     query_vector = embed_text(fault_signature)
 
@@ -118,7 +168,7 @@ def recall(fault_signature: str, similarity_threshold: float = 0.80) -> Optional
                 collection_name=COLLECTION_NAME,
                 query=query_vector,
                 score_threshold=similarity_threshold,
-                limit=5
+                limit=50
             )
             results = getattr(res_obj, "points", []) or []
         else:
@@ -126,16 +176,22 @@ def recall(fault_signature: str, similarity_threshold: float = 0.80) -> Optional
                 collection_name=COLLECTION_NAME,
                 query_vector=query_vector,
                 score_threshold=similarity_threshold,
-                limit=5
+                limit=50
             ) or []
 
         for res in results:
             payload = res.payload or {}
             outcome = str(payload.get("outcome", "")).lower()
-            # Safety check: only recall successful resolutions
-            if outcome in ("resolved", "success"):
+            stored_key = payload.get("symptom_key")
+            score = float(getattr(res, "score", 0.0))
+            if (
+                outcome in ("resolved", "success")
+                and score >= similarity_threshold
+                and isinstance(stored_key, str)
+                and len(stored_key) > 0
+                and stored_key == expected_symptom_key
+            ):
                 result_payload = payload.copy()
-                score = float(getattr(res, "score", 0.0))
                 result_payload["confidence"] = score
                 result_payload["similarity_score"] = score
                 return result_payload

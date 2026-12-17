@@ -21,7 +21,7 @@ function App() {
   const [triggerId, setTriggerId] = useState(`inc-p5-${Math.floor(Math.random() * 8999 + 1000)}`)
   const [faultType, setFaultType] = useState('memory_pressure')
   const [triggerDesc, setTriggerDesc] = useState('Critical memory leak on checkout service causing high memory pressure')
-  const [triggerAction, setTriggerAction] = useState('restart_service')
+  const [triggerAction, setTriggerAction] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
 
   const terminalRef = useRef(null)
@@ -216,14 +216,15 @@ function App() {
       }
 
       // 2. Trigger incident pipeline via Orchestrator API (port 8002)
+      const incidentPayload = {
+        incident_id: triggerId,
+        description: triggerDesc,
+        ...(triggerAction ? { desired_action_type: triggerAction } : {})
+      }
       const res = await fetch(`${ORCH_API}/incidents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          incident_id: triggerId,
-          description: triggerDesc,
-          desired_action_type: triggerAction
-        })
+        body: JSON.stringify(incidentPayload)
       })
 
       if (res.ok) {
@@ -401,6 +402,7 @@ function App() {
             <div className="input-group">
               <label>Desired Action Type</label>
               <select value={triggerAction} onChange={(e) => setTriggerAction(e.target.value)}>
+                <option value="">Let the agent decide</option>
                 <option value="restart_service">restart_service (Risky / Approval Needed)</option>
                 <option value="throttle_process">throttle_process (Risky / Approval Needed)</option>
                 <option value="trigger_circuit_breaker">trigger_circuit_breaker (Risky / Approval Needed)</option>

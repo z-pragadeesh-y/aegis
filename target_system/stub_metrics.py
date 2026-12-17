@@ -1,10 +1,23 @@
 import os
 import json
+import copy
 from typing import Dict, Any, Optional
 from filelock import FileLock
 
 STATE_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 LOCK_FILE_PATH = STATE_FILE_PATH + ".lock"
+
+HEALTHY_LOG_LINES = [
+    "INFO: System metrics operating within normal SLA parameters",
+    "INFO: Health check status operational",
+    "INFO: Telemetry metrics collection normal"
+]
+
+CONNECTION_POOL_LOG_LINES = [
+    "ERROR: Connection pool exhaustion detected in DB driver",
+    "WARNING: Response time spike on /api/v1/checkout",
+    "ERROR: Query timeout after 30s"
+]
 
 HEALTHY_BASELINE_STATE = {
     "cpu_percent": 15.0,
@@ -14,7 +27,9 @@ HEALTHY_BASELINE_STATE = {
     "response_time_ms": 120.0,
     "active_connections": 150,
     "connectivity": True,
-    "instance_serving": True
+    "instance_serving": True,
+    "fault": None,
+    "log_lines": list(HEALTHY_LOG_LINES),
 }
 
 BASELINE_DEGRADED_STATE = {
@@ -25,7 +40,9 @@ BASELINE_DEGRADED_STATE = {
     "response_time_ms": 1200.0,
     "active_connections": 600,
     "connectivity": True,
-    "instance_serving": True
+    "instance_serving": True,
+    "fault": "connection_pool",
+    "log_lines": list(CONNECTION_POOL_LOG_LINES),
 }
 
 def load_all_states() -> Dict[str, Dict[str, Any]]:
@@ -58,13 +75,13 @@ def reset_state(incident_id: Optional[str] = None, healthy: bool = False) -> Dic
     with FileLock(LOCK_FILE_PATH, timeout=10.0):
         all_states = load_all_states()
         if incident_id:
-            all_states[incident_id] = target.copy()
+            all_states[incident_id] = copy.deepcopy(target)
             save_all_states(all_states)
-            return all_states[incident_id].copy()
+            return copy.deepcopy(all_states[incident_id])
         else:
             all_states = {}
             save_all_states(all_states)
-            return target.copy()
+            return copy.deepcopy(target)
 
 def read_state(incident_id: str = "default") -> Dict[str, Any]:
     """
@@ -76,19 +93,21 @@ def read_state(incident_id: str = "default") -> Dict[str, Any]:
     with FileLock(LOCK_FILE_PATH, timeout=10.0):
         all_states = load_all_states()
         if incident_id not in all_states or not isinstance(all_states[incident_id], dict) or "cpu_percent" not in all_states[incident_id]:
-            all_states[incident_id] = BASELINE_DEGRADED_STATE.copy()
+            all_states[incident_id] = copy.deepcopy(BASELINE_DEGRADED_STATE)
             save_all_states(all_states)
         else:
             state = all_states[incident_id]
+            is_healthy = str(state.get("status", "")).lower() == "healthy"
+            fallback_src = HEALTHY_BASELINE_STATE if is_healthy else BASELINE_DEGRADED_STATE
             updated = False
-            for k, v in BASELINE_DEGRADED_STATE.items():
+            for k, v in fallback_src.items():
                 if k not in state:
-                    state[k] = v
+                    state[k] = copy.deepcopy(v)
                     updated = True
             if updated:
                 all_states[incident_id] = state
                 save_all_states(all_states)
-        return all_states[incident_id].copy()
+        return copy.deepcopy(all_states[incident_id])
 
 def write_state(incident_id: str, new_state: dict):
     """
@@ -97,56 +116,19 @@ def write_state(incident_id: str, new_state: dict):
     """
     with FileLock(LOCK_FILE_PATH, timeout=10.0):
         all_states = load_all_states()
-        all_states[incident_id] = new_state
+        all_states[incident_id] = copy.deepcopy(new_state)
         save_all_states(all_states)
 
 def get_current_metrics(incident_id: str) -> dict:
     """
-    Returns telemetry payload merging per-incident state.json fields with simulated log lines.
+    Returns telemetry payload from persisted incident state without leaking incident_id or fault name.
     """
     current_state = read_state(incident_id)
-    id_lower = incident_id.lower()
-    
-    if "memory" in id_lower or "oom" in id_lower:
-        logs = [
-            "ERROR: OutOfMemoryError: Java heap space",
-            "WARNING: Worker process memory usage exceeded threshold (95%)",
-            "ERROR: Service checkout-v1 health check failed (timeout)"
-        ]
-    elif "cpu" in id_lower or "spike" in id_lower:
-        logs = [
-            "WARNING: CPU usage high contention on pool worker thread",
-            "ERROR: Response latency exceeds SLA limit"
-        ]
-    elif "packet" in id_lower or "network" in id_lower or "loss" in id_lower:
-        logs = [
-            "ERROR: Packet loss detected across gateway interface eth0",
-            "WARNING: TCP retransmission count exceeded threshold"
-        ]
-    elif "latency" in id_lower:
-        logs = [
-            "WARNING: High latency observed on service endpoints",
-            "INFO: Downstream service response delayed"
-        ]
-    elif "pod" in id_lower or "instance" in id_lower:
-        logs = [
-            "WARNING: Instance registered in service mesh but not responding to health pings",
-            "ERROR: Traffic routing failure to non-serving pod"
-        ]
-    elif "routine" in id_lower or "health" in id_lower or "check" in id_lower:
-        logs = [
-            "INFO: System metrics operating within normal SLA parameters",
-            "INFO: Health check status operational",
-            "INFO: Telemetry metrics collection normal"
-        ]
-    else:
-        logs = [
-            "ERROR: Connection pool exhaustion detected in DB driver",
-            "WARNING: Response time spike on /api/v1/checkout",
-            "ERROR: Query timeout after 30s"
-        ]
-
-    metrics = current_state.copy()
-    metrics["incident_id"] = incident_id
-    metrics["recent_log_lines"] = logs
-    return metrics
+    log_lines = current_state.pop("log_lines", None)
+    current_state.pop("fault", None)
+    current_state.pop("incident_id", None)
+    if log_lines is None:
+        is_healthy = str(current_state.get("status", "")).lower() == "healthy"
+        log_lines = list(HEALTHY_LOG_LINES if is_healthy else CONNECTION_POOL_LOG_LINES)
+    current_state["recent_log_lines"] = list(log_lines)
+    return current_state

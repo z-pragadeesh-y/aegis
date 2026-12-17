@@ -1,11 +1,36 @@
 import os
 import json
-import random
+import copy
 import sys
 from filelock import FileLock
 
 STATE_FILE = "/data/state.json"
 LOCK_FILE = "/data/state.json.lock"
+
+HEALTHY_LOG_LINES = [
+    "INFO: System metrics operating within normal SLA parameters",
+    "INFO: Health check status operational",
+    "INFO: Telemetry metrics collection normal",
+]
+
+CONNECTION_POOL_LOG_LINES = [
+    "ERROR: Connection pool exhaustion detected in DB driver",
+    "WARNING: Response time spike on /api/v1/checkout",
+    "ERROR: Query timeout after 30s",
+]
+
+HEALTHY_BASELINE_STATE = {
+    "cpu_percent": 15.0,
+    "memory_percent": 25.0,
+    "error_rate": 0.01,
+    "status": "healthy",
+    "response_time_ms": 120.0,
+    "active_connections": 150,
+    "connectivity": True,
+    "instance_serving": True,
+    "fault": None,
+    "log_lines": list(HEALTHY_LOG_LINES),
+}
 
 BASELINE_DEGRADED_STATE = {
     "cpu_percent": 92.0,
@@ -15,73 +40,86 @@ BASELINE_DEGRADED_STATE = {
     "response_time_ms": 1200.0,
     "active_connections": 600,
     "connectivity": True,
-    "instance_serving": True
+    "instance_serving": True,
+    "fault": "connection_pool",
+    "log_lines": list(CONNECTION_POOL_LOG_LINES),
 }
+
+FAULT_REMEDIATION_MAP = {
+    "memory_pressure": {"restart_service", "restart_instance"},
+    "cpu_pressure": {"throttle_process"},
+    "latency_injection": {"trigger_circuit_breaker", "reroute_traffic"},
+    "packet_loss": {"reroute_traffic"},
+    "pod_failure": {"restart_instance", "replace_instance"},
+    "connection_pool": {"restart_service", "rollback_deploy"},
+}
+
+
+def apply_action_to_state_file(
+    action_type: str,
+    state_file: str = STATE_FILE,
+    lock_file: str = LOCK_FILE,
+    incident_id: str = "default",
+) -> bool:
+    """
+    Applies action_type to incident_id's entry in state_file under lock_file.
+    Only an action matching the stored fault sets the healthy baseline,
+    normal logs, and clears the fault; anything else leaves state unchanged.
+    Returns True if state was fixed, False otherwise.
+    """
+    with FileLock(lock_file, timeout=10.0):
+        all_states = {}
+        if os.path.exists(state_file):
+            try:
+                with open(state_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        all_states = loaded
+            except Exception as e:
+                print(f"Error reading state file: {e}")
+
+        if "cpu_percent" in all_states:
+            all_states = {"default": all_states}
+
+        if incident_id in all_states and isinstance(all_states[incident_id], dict):
+            state = copy.deepcopy(all_states[incident_id])
+        else:
+            state = copy.deepcopy(BASELINE_DEGRADED_STATE)
+
+        fault = state.get("fault")
+        if fault is None and "fault" not in state and str(state.get("status", "")).lower() != "healthy":
+            fault = "connection_pool"
+
+        allowed_actions = FAULT_REMEDIATION_MAP.get(fault, set())
+        if fault not in FAULT_REMEDIATION_MAP or action_type not in allowed_actions:
+            return False
+
+        all_states[incident_id] = copy.deepcopy(HEALTHY_BASELINE_STATE)
+        try:
+            with open(state_file, "w", encoding="utf-8") as f:
+                json.dump(all_states, f, indent=2)
+        except Exception as e:
+            print(f"Error writing state file: {e}")
+            return False
+        return True
+
 
 def main():
     action_type = os.getenv("ACTION_TYPE", "").strip()
     incident_id = os.getenv("INCIDENT_ID", "default").strip()
 
-    with FileLock(LOCK_FILE, timeout=10.0):
-        if not os.path.exists(STATE_FILE):
-            print(f"State file {STATE_FILE} not found")
-            sys.exit(0)
+    if not os.path.exists(STATE_FILE):
+        print(f"State file {STATE_FILE} not found")
+        sys.exit(0)
 
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                all_states = json.load(f)
-                if not isinstance(all_states, dict):
-                    all_states = {}
-        except Exception as e:
-            print(f"Error reading state file: {e}")
-            all_states = {}
-
-        if "cpu_percent" in all_states:
-            all_states = {"default": all_states}
-
-        state = all_states.get(incident_id, BASELINE_DEGRADED_STATE.copy())
-
-        if action_type in ("restart_service", "restart_instance", "replace_instance", "rollback_deploy"):
-            state["cpu_percent"] = round(random.uniform(10.0, 25.0), 1)
-            state["memory_percent"] = round(random.uniform(20.0, 35.0), 1)
-            state["error_rate"] = round(random.uniform(0.005, 0.02), 3)
-            state["response_time_ms"] = round(random.uniform(80.0, 150.0), 1)
-            state["active_connections"] = random.randint(100, 200)
-            state["connectivity"] = True
-            state["instance_serving"] = True
-            state["status"] = "healthy"
-        elif action_type == "throttle_process":
-            current_cpu = float(state.get("cpu_percent", 92.0))
-            current_latency = float(state.get("response_time_ms", 1200.0))
-            new_cpu = round(current_cpu * 0.5, 1)
-            new_latency = round(current_latency * 0.5, 1)
-            state["cpu_percent"] = new_cpu
-            state["response_time_ms"] = new_latency
-            if new_cpu < 40.0 or new_latency < 300.0:
-                state["status"] = "healthy"
-        elif action_type in ("trigger_circuit_breaker", "reroute_traffic"):
-            new_err = round(random.uniform(0.005, 0.02), 3)
-            state["error_rate"] = new_err
-            state["connectivity"] = True
-            state["active_connections"] = random.randint(100, 250)
-            state["response_time_ms"] = round(random.uniform(100.0, 200.0), 1)
-            if new_err < 0.05 and state.get("connectivity", True):
-                state["status"] = "healthy"
-        elif action_type in ("read_logs", "read_metrics"):
-            pass
-        else:
-            # Destructive or unrecognized actions: no-op
-            pass
-
-        all_states[incident_id] = state
-
-        try:
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(all_states, f, indent=2)
-        except Exception as e:
-            print(f"Error writing state file: {e}")
-
+    apply_action_to_state_file(
+        action_type=action_type,
+        state_file=STATE_FILE,
+        lock_file=LOCK_FILE,
+        incident_id=incident_id,
+    )
     sys.exit(0)
+
 
 if __name__ == "__main__":
     main()

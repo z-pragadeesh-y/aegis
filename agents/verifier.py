@@ -117,15 +117,12 @@ def verify_remediation(action_type: str, before_metrics: Dict[str, Any], after_m
     # Local deterministic sanity check independent of LLM
     llm_resolved = parsed_res.resolved
     after_status = str(after_metrics.get("status", "")).lower()
-    before_status = str(before_metrics.get("status", "")).lower()
-    
-    before_cpu = float(before_metrics.get("cpu_percent", 0.0))
-    after_cpu = float(after_metrics.get("cpu_percent", 0.0))
-    before_err = float(before_metrics.get("error_rate", 0.0))
-    after_err = float(after_metrics.get("error_rate", 0.0))
 
-    if llm_resolved and after_status == "degraded" and (after_cpu >= before_cpu or after_err >= before_err):
-        override_summary = f"{parsed_res.summary} [OVERRIDE] Local sanity check set resolved=False because after status is still 'degraded' (CPU: {after_cpu}%, error_rate: {after_err})"
+    if llm_resolved and after_status != "healthy":
+        override_summary = (
+            f"{parsed_res.summary} [OVERRIDE] Local sanity check set resolved=False "
+            f"because after status is '{after_status}' (not 'healthy')"
+        )
         return VerifierResult(
             resolved=False,
             summary=override_summary,

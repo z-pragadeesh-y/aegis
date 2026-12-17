@@ -246,7 +246,8 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
                 fault_signature=fault_sig,
                 action_taken=action_dict,
                 outcome="resolved",
-                resolution_time_seconds=elapsed_sec
+                resolution_time_seconds=elapsed_sec,
+                metrics=before_metrics,
             )
             t_rem_elapsed = (time.time() - t_rem_start) * 1000.0
             log_event(state, f"[MEMORY ENGINE] Successfully stored resolution memory for incident '{state.incident_id}' in {t_rem_elapsed:.1f}ms (resolution_time: {elapsed_sec}s)")
@@ -285,7 +286,7 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
 
     recalled_memory = None
     try:
-        recalled_memory = memory_recall(fault_sig, similarity_threshold=0.80)
+        recalled_memory = memory_recall(fault_sig, similarity_threshold=0.80, metrics=metrics)
     except Exception as me_err:
         log_event(state, f"[MEMORY ENGINE] Recall query error: {me_err}")
 

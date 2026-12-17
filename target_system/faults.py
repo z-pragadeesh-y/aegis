@@ -23,7 +23,13 @@ def inject_memory_pressure(incident_id: str) -> Dict[str, Any]:
         "response_time_ms": 120.0,
         "active_connections": 150,
         "connectivity": True,
-        "instance_serving": True
+        "instance_serving": True,
+        "fault": "memory_pressure",
+        "log_lines": [
+            "ERROR: OutOfMemoryError: Java heap space",
+            "WARNING: Worker process memory usage exceeded threshold (95%)",
+            "ERROR: Service checkout-v1 health check failed (timeout)",
+        ],
     })
     write_state(incident_id, state)
     return state.copy()
@@ -42,7 +48,12 @@ def inject_cpu_pressure(incident_id: str) -> Dict[str, Any]:
         "response_time_ms": round(random.uniform(800.0, 1500.0), 1),
         "active_connections": 350,
         "connectivity": True,
-        "instance_serving": True
+        "instance_serving": True,
+        "fault": "cpu_pressure",
+        "log_lines": [
+            "WARNING: CPU usage high contention on pool worker thread",
+            "ERROR: Response latency exceeds SLA limit",
+        ],
     })
     write_state(incident_id, state)
     return state.copy()
@@ -61,7 +72,12 @@ def inject_latency_injection(incident_id: str) -> Dict[str, Any]:
         "response_time_ms": round(random.uniform(1000.0, 3000.0), 1),
         "active_connections": 220,
         "connectivity": True,
-        "instance_serving": True
+        "instance_serving": True,
+        "fault": "latency_injection",
+        "log_lines": [
+            "WARNING: High latency observed on service endpoints",
+            "INFO: Downstream service response delayed",
+        ],
     })
     write_state(incident_id, state)
     return state.copy()
@@ -80,7 +96,12 @@ def inject_packet_loss(incident_id: str) -> Dict[str, Any]:
         "response_time_ms": 2800.0,
         "active_connections": random.randint(0, 5),
         "connectivity": False,
-        "instance_serving": True
+        "instance_serving": True,
+        "fault": "packet_loss",
+        "log_lines": [
+            "ERROR: Packet loss detected across gateway interface eth0",
+            "WARNING: TCP retransmission count exceeded threshold",
+        ],
     })
     write_state(incident_id, state)
     return state.copy()
@@ -98,7 +119,12 @@ def inject_pod_failure(incident_id: str) -> Dict[str, Any]:
         "response_time_ms": 120.0,
         "active_connections": 0,
         "connectivity": True,
-        "instance_serving": False
+        "instance_serving": False,
+        "fault": "pod_failure",
+        "log_lines": [
+            "WARNING: Instance registered in service mesh but not responding to health pings",
+            "ERROR: Traffic routing failure to non-serving pod",
+        ],
     })
     write_state(incident_id, state)
     return state.copy()
