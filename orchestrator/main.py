@@ -1,12 +1,13 @@
 import os
 import time
+import hmac
 import threading
 import httpx
 import asyncio
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, Any, List, Optional
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -48,13 +49,23 @@ class IncidentState(BaseModel):
     diagnosis: Optional[Dict[str, Any]] = None
     proposed_action: Optional[Dict[str, Any]] = None
     policy_verdict: Optional[Dict[str, Any]] = None
-    approval_token: Optional[str] = None
     postmortem: Optional[str] = None
     event_log: List[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 incidents_db: Dict[str, IncidentState] = {}
+approval_tokens: Dict[str, str] = {}
+
+def require_aegis_key(
+    x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
+) -> str:
+    expected = os.getenv("AEGIS_APPROVAL_KEY")
+    if not expected or x_aegis_key is None:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not hmac.compare_digest(x_aegis_key.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return x_aegis_key
 llm_call_counters = {
     "detective_calls": 0,
     "remediator_calls": 0,
@@ -327,7 +338,7 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
     try:
         p_action = RemediatorAction(**state.proposed_action) if isinstance(state.proposed_action, dict) else state.proposed_action
         verdict_res = submit_to_policy_gateway(p_action, gateway_url=GATEWAY_URL)
-        state.policy_verdict = verdict_res
+        state.policy_verdict = {k: v for k, v in verdict_res.items() if k != "token"}
         verdict = verdict_res.get("verdict")
         deciding_rule = verdict_res.get("deciding_rule")
 
@@ -337,9 +348,10 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
         elif verdict == "needs-approval":
             token = verdict_res.get("token")
             expires_at = verdict_res.get("expires_at")
-            state.approval_token = token
+            if token:
+                approval_tokens[state.incident_id] = token
             state.status = IncidentStatus.awaiting_approval
-            log_event(state, f"Action requires human approval (rule '{deciding_rule}'). Token: {token}, expires: {expires_at}")
+            log_event(state, f"Action requires human approval (rule '{deciding_rule}'), expires: {expires_at}")
         else:
             log_event(state, f"Action denied by Policy Gateway rule '{deciding_rule}'")
             state.status = IncidentStatus.failed
@@ -351,7 +363,7 @@ app = FastAPI(title="Aegis Orchestrator")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -385,7 +397,7 @@ def list_incidents():
     return list(incidents_db.values())
 
 @app.post("/incidents/{incident_id}/confirm", response_model=IncidentState)
-def confirm_incident_approval(incident_id: str):
+def confirm_incident_approval(incident_id: str, aegis_key: str = Depends(require_aegis_key)):
     if incident_id not in incidents_db:
         raise HTTPException(status_code=404, detail="Incident not found")
 
@@ -393,23 +405,28 @@ def confirm_incident_approval(incident_id: str):
     if state.status != IncidentStatus.awaiting_approval:
         raise HTTPException(status_code=400, detail=f"Incident is in '{state.status}' state, not 'awaiting_approval'")
 
-    token = state.approval_token
+    token = approval_tokens.get(incident_id)
     if not token:
         raise HTTPException(status_code=400, detail="No approval token found on incident")
 
-    log_event(state, f"Sending approval confirmation to Policy Gateway for token '{token}'")
+    log_event(state, "Sending approval confirmation to Policy Gateway")
     try:
-        resp = httpx.post(f"{GATEWAY_URL}/confirm/{token}", timeout=10.0)
+        resp = httpx.post(
+            f"{GATEWAY_URL}/confirm/{token}",
+            headers={"X-Aegis-Key": aegis_key},
+            timeout=10.0,
+        )
         resp.raise_for_status()
         c_data = resp.json()
         result = c_data.get("result")
+        approval_tokens.pop(incident_id, None)
 
         if result == "approved":
-            log_event(state, f"Policy Gateway confirmed approval for token '{token}'")
+            log_event(state, "Policy Gateway confirmed approval")
             thread = threading.Thread(target=execute_remediation_and_verify, args=(state,))
             thread.start()
         elif result == "expired":
-            log_event(state, f"Approval token '{token}' has expired")
+            log_event(state, "Approval token has expired")
             state.status = IncidentStatus.failed
         else:
             log_event(state, f"Approval confirmation returned '{result}'")

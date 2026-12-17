@@ -1,10 +1,11 @@
 import os
 import json
+import hmac
 import sqlite3
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -26,6 +27,16 @@ os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 APPROVAL_TOKEN_TTL_SECONDS = 120
 
 pending_tokens: Dict[str, Dict[str, Any]] = {}
+
+def require_aegis_key(
+    x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
+) -> str:
+    expected = os.getenv("AEGIS_APPROVAL_KEY")
+    if not expected or x_aegis_key is None:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not hmac.compare_digest(x_aegis_key.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return x_aegis_key
 
 def get_db_connection():
     conn = sqlite3.connect(DB_PATH)
@@ -102,7 +113,7 @@ app = FastAPI(title="Aegis Policy Gateway")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -196,7 +207,7 @@ def evaluate_action(req: EvaluateRequest):
         )
 
 @app.post("/confirm/{token}", response_model=ConfirmResponse)
-def confirm_action(token: str):
+def confirm_action(token: str, _: str = Depends(require_aegis_key)):
     if token not in pending_tokens:
         return ConfirmResponse(result="not_found")
         
@@ -225,7 +236,7 @@ def get_audit_log(limit: int = 50):
     with get_db_connection() as conn:
         cursor = conn.execute(
             """
-            SELECT id, timestamp, action_type, action_payload, verdict, deciding_rule, token
+            SELECT id, timestamp, action_type, action_payload, verdict, deciding_rule
             FROM audit_log
             ORDER BY id DESC
             LIMIT ?
@@ -241,7 +252,6 @@ def get_audit_log(limit: int = 50):
                 "action_type": r["action_type"],
                 "action_payload": r["action_payload"],
                 "verdict": r["verdict"],
-                "deciding_rule": r["deciding_rule"],
-                "token": r["token"]
+                "deciding_rule": r["deciding_rule"]
             })
         return result

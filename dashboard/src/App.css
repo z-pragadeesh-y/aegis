@@ -84,6 +84,21 @@ body {
   color: var(--text-muted);
 }
 
+.approval-key-input {
+  background: #1f2937;
+  border: 1px solid #374151;
+  color: var(--text-main);
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  width: 165px;
+  outline: none;
+}
+
+.approval-key-input:focus {
+  border-color: var(--accent-blue);
+}
+
 .dot {
   width: 10px;
   height: 10px;

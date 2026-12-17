@@ -20,6 +20,7 @@ def run_single_rehearsal_pass(run_index: int):
     print(f"AEGIS DEMO REHEARSAL RUN #{run_index} (PRD SECTION 9.1 SEQUENCE)")
     print(f"=========================================================================")
     client = TestClient(orch_main.app)
+    auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
     start_total_time = time.time()
 
     # Step 1: Trigger primary incident ("Connection Pool / CPU Pressure")
@@ -37,7 +38,7 @@ def run_single_rehearsal_pass(run_index: int):
     
     # Inject fault into target system
     try:
-        httpx.post(f"{TARGET_URL}/faults/cpu_pressure?incident_id={inc_id_1}", timeout=5.0)
+        httpx.post(f"{TARGET_URL}/faults/cpu_pressure?incident_id={inc_id_1}", headers=auth_headers, timeout=5.0)
     except Exception:
         pass # Stub metrics will fall back cleanly
 
@@ -75,15 +76,14 @@ def run_single_rehearsal_pass(run_index: int):
         print(f"  -> Polling timed out/failed. Final Status: {final_check.get('status')}")
         print(f"  -> Event Log: {json.dumps(final_check.get('event_log'), indent=2)}")
     assert awaiting_state is not None, f"Run #{run_index} Primary incident failed to reach awaiting_approval"
-    token_1 = awaiting_state.get("approval_token")
-    print(f"  -> Reached 'awaiting_approval' in {t_creation_to_approval:.2f}s | Token: {token_1}")
+    print(f"  -> Reached 'awaiting_approval' in {t_creation_to_approval:.2f}s")
     print(f"  -> Step A LLM Calls Executed: Detective={det_a_calls}, Remediator={rem_a_calls}")
     print(f"  -> Detective Root Cause: {repr(((awaiting_state.get('diagnosis') or {}).get('root_cause', '')).encode('ascii', 'ignore').decode('ascii')[:80])}")
 
     # Step 2: Simulate Human Approval Click (POST /incidents/{inc_id}/confirm)
     print(f"[STEP B] Simulating Human Approval Click (/confirm)...")
     confirm_start = time.time()
-    confirm_resp = client.post(f"/incidents/{inc_id_1}/confirm")
+    confirm_resp = client.post(f"/incidents/{inc_id_1}/confirm", headers=auth_headers)
     confirm_http_latency_ms = (time.time() - confirm_start) * 1000.0
     print(f"  -> /confirm HTTP Response Latency: {confirm_http_latency_ms:.2f} ms (Status: {confirm_resp.status_code})")
 
@@ -143,7 +143,7 @@ def run_single_rehearsal_pass(run_index: int):
     )
 
     # Confirm second incident
-    client.post(f"/incidents/{inc_id_2}/confirm")
+    client.post(f"/incidents/{inc_id_2}/confirm", headers=auth_headers)
     done_fast = time.time()
     while time.time() - done_fast < 30.0:
         res = client.get(f"/incidents/{inc_id_2}").json()
@@ -171,7 +171,7 @@ def run_single_rehearsal_pass(run_index: int):
         time.sleep(0.2)
 
     if stretch_state and stretch_state.get("status") == "awaiting_approval":
-        client.post(f"/incidents/{inc_id_3}/confirm")
+        client.post(f"/incidents/{inc_id_3}/confirm", headers=auth_headers)
         poll_s_done = time.time()
         while time.time() - poll_s_done < 45.0:
             res = client.get(f"/incidents/{inc_id_3}").json()

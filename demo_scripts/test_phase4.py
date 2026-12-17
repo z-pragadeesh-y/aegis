@@ -47,6 +47,7 @@ def wait_for_incident_data(client: TestClient, incident_id: str, check_fn, timeo
 def run_phase4_tests():
     print("=== Aegis Phase 4 Test Suite ===")
     client = TestClient(orch_main.app)
+    auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
     passed = 0
     total = 7
     ts = int(time.time())
@@ -78,10 +79,9 @@ def run_phase4_tests():
         
         data = wait_for_incident_data(client, cold_inc_id, lambda d: d.get("status") in ("awaiting_approval", "failed"), timeout=60.0)
         init_status = data.get("status")
-        token = data.get("approval_token")
 
-        if init_status == "awaiting_approval" and token:
-            confirm_resp = client.post(f"/incidents/{cold_inc_id}/confirm")
+        if init_status == "awaiting_approval":
+            confirm_resp = client.post(f"/incidents/{cold_inc_id}/confirm", headers=auth_headers)
             data = wait_for_incident_data(client, cold_inc_id, lambda d: d.get("status") in ("done", "failed"), timeout=60.0)
             final_status = data.get("status")
         else:
@@ -144,7 +144,6 @@ def run_phase4_tests():
         
         data = wait_for_incident_data(client, repeat_inc_id, lambda d: d.get("status") in ("awaiting_approval", "failed"), timeout=60.0)
         init_status = data.get("status")
-        token = data.get("approval_token")
         event_log = data.get("event_log", [])
 
         fast_path_log = any("[FAST PATH TRIGGERED]" in log for log in event_log)
@@ -153,7 +152,7 @@ def run_phase4_tests():
 
         print(f"Fast Path Log Present: {fast_path_log}")
         print(f"LLM Call Instrumentation: detective_calls={det_calls}, remediator_calls={rem_calls}")
-        print(f"Policy Gateway Status: status='{init_status}', token='{token}'")
+        print(f"Policy Gateway Status: status='{init_status}'")
 
         has_audit_row = False
         if os.path.exists(AUDIT_DB_PATH):
@@ -165,8 +164,8 @@ def run_phase4_tests():
             print(f"Recent Policy Gateway Audit Log Rows: {rows}")
             has_audit_row = any(r[1] == "restart_service" for r in rows)
 
-        if init_status == "awaiting_approval" and token:
-            confirm_resp = client.post(f"/incidents/{repeat_inc_id}/confirm")
+        if init_status == "awaiting_approval":
+            confirm_resp = client.post(f"/incidents/{repeat_inc_id}/confirm", headers=auth_headers)
             c_data = wait_for_incident_data(client, repeat_inc_id, lambda d: d.get("status") in ("done", "failed"), timeout=60.0)
             final_status = c_data.get("status")
         else:

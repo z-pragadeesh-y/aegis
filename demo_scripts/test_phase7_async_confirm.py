@@ -12,6 +12,7 @@ from target_system.stub_metrics import reset_state
 def test_async_confirm_latency():
     print("=== Phase 7 Async /confirm Latency & Background Execution Test ===")
     client = TestClient(orch_main.app)
+    auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
     ts = int(time.time())
     inc_id = f"test-p7-async-{ts}"
     reset_state(inc_id)
@@ -37,7 +38,7 @@ def test_async_confirm_latency():
 
     # 3. Call POST /incidents/{inc_id}/confirm and measure precise HTTP wall-clock latency
     confirm_start = time.time()
-    confirm_resp = client.post(f"/incidents/{inc_id}/confirm")
+    confirm_resp = client.post(f"/incidents/{inc_id}/confirm", headers=auth_headers)
     confirm_elapsed_ms = (time.time() - confirm_start) * 1000.0
 
     print(f"POST /incidents/{inc_id}/confirm Response Code: {confirm_resp.status_code}")

@@ -1,12 +1,15 @@
 import os
 import sys
-from fastapi import FastAPI, HTTPException, Query
+import hmac
+from fastapi import FastAPI, HTTPException, Query, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from typing import Dict, Any
+from typing import Dict, Any, Optional
+from dotenv import load_dotenv
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
+load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
 from target_system.stub_metrics import get_current_metrics, read_state
 from target_system.faults import (
@@ -22,11 +25,21 @@ app = FastAPI(title="Aegis Simulated Target System Fault Injection API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+def require_aegis_key(
+    x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
+) -> str:
+    expected = os.getenv("AEGIS_APPROVAL_KEY")
+    if not expected or x_aegis_key is None:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not hmac.compare_digest(x_aegis_key.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return x_aegis_key
 
 FAULT_HANDLERS = {
     "memory_pressure": inject_memory_pressure,
@@ -37,7 +50,11 @@ FAULT_HANDLERS = {
 }
 
 @app.post("/faults/{fault_type}")
-def trigger_fault(fault_type: str, incident_id: str = Query("default")) -> Dict[str, Any]:
+def trigger_fault(
+    fault_type: str,
+    incident_id: str = Query("default"),
+    _: str = Depends(require_aegis_key),
+) -> Dict[str, Any]:
     if fault_type not in FAULT_HANDLERS:
         raise HTTPException(
             status_code=400,
@@ -53,7 +70,10 @@ def trigger_fault(fault_type: str, incident_id: str = Query("default")) -> Dict[
     }
 
 @app.post("/reset")
-def reset_incident(incident_id: str = Query("default")) -> Dict[str, Any]:
+def reset_incident(
+    incident_id: str = Query("default"),
+    _: str = Depends(require_aegis_key),
+) -> Dict[str, Any]:
     new_state = reset_to_healthy(incident_id)
     return {
         "status": "success",

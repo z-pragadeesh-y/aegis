@@ -33,6 +33,7 @@ def run_phase6_test_suite():
     
     target_client = TestClient(target_api.app)
     orch_client = TestClient(orch_main.app)
+    auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
     
     passed_count = 0
     total_tests = 4
@@ -48,7 +49,7 @@ def run_phase6_test_suite():
         # a) Memory Pressure
         inc_mem = f"inc-p6-test-memory-{ts}"
         t0 = time.time()
-        res_mem = target_client.post(f"/faults/memory_pressure?incident_id={inc_mem}")
+        res_mem = target_client.post(f"/faults/memory_pressure?incident_id={inc_mem}", headers=auth_headers)
         met_mem = target_client.get(f"/metrics/{inc_mem}").json()
         dur_mem = time.time() - t0
         fault_results["memory_pressure"] = met_mem
@@ -59,7 +60,7 @@ def run_phase6_test_suite():
         # b) CPU Pressure
         inc_cpu = f"inc-p6-test-cpu-{ts}"
         t0 = time.time()
-        res_cpu = target_client.post(f"/faults/cpu_pressure?incident_id={inc_cpu}")
+        res_cpu = target_client.post(f"/faults/cpu_pressure?incident_id={inc_cpu}", headers=auth_headers)
         met_cpu = target_client.get(f"/metrics/{inc_cpu}").json()
         dur_cpu = time.time() - t0
         fault_results["cpu_pressure"] = met_cpu
@@ -70,7 +71,7 @@ def run_phase6_test_suite():
         # c) Latency Injection
         inc_lat = f"inc-p6-test-latency-{ts}"
         t0 = time.time()
-        res_lat = target_client.post(f"/faults/latency_injection?incident_id={inc_lat}")
+        res_lat = target_client.post(f"/faults/latency_injection?incident_id={inc_lat}", headers=auth_headers)
         met_lat = target_client.get(f"/metrics/{inc_lat}").json()
         dur_lat = time.time() - t0
         fault_results["latency_injection"] = met_lat
@@ -81,7 +82,7 @@ def run_phase6_test_suite():
         # d) Packet Loss
         inc_pkt = f"inc-p6-test-packet-{ts}"
         t0 = time.time()
-        res_pkt = target_client.post(f"/faults/packet_loss?incident_id={inc_pkt}")
+        res_pkt = target_client.post(f"/faults/packet_loss?incident_id={inc_pkt}", headers=auth_headers)
         met_pkt = target_client.get(f"/metrics/{inc_pkt}").json()
         dur_pkt = time.time() - t0
         fault_results["packet_loss"] = met_pkt
@@ -93,7 +94,7 @@ def run_phase6_test_suite():
         # e) Pod Failure
         inc_pod = f"inc-p6-test-pod-{ts}"
         t0 = time.time()
-        res_pod = target_client.post(f"/faults/pod_failure?incident_id={inc_pod}")
+        res_pod = target_client.post(f"/faults/pod_failure?incident_id={inc_pod}", headers=auth_headers)
         met_pod = target_client.get(f"/metrics/{inc_pod}").json()
         dur_pod = time.time() - t0
         fault_results["pod_failure"] = met_pod
@@ -121,7 +122,7 @@ def run_phase6_test_suite():
         ]
 
         for fault_type, inc_id in fault_types:
-            target_client.post(f"/faults/{fault_type}?incident_id={inc_id}")
+            target_client.post(f"/faults/{fault_type}?incident_id={inc_id}", headers=auth_headers)
             metrics = target_client.get(f"/metrics/{inc_id}").json()
             
             # Analyze metrics directly using Groq Detective agent
@@ -149,11 +150,11 @@ def run_phase6_test_suite():
     reset_data = {}
     try:
         inc_reset = f"inc-p6-test-reset-{ts}"
-        target_client.post(f"/faults/cpu_pressure?incident_id={inc_reset}")
+        target_client.post(f"/faults/cpu_pressure?incident_id={inc_reset}", headers=auth_headers)
         before_state = target_client.get(f"/metrics/{inc_reset}").json()
         
         t0 = time.time()
-        res_reset = target_client.post(f"/reset?incident_id={inc_reset}")
+        res_reset = target_client.post(f"/reset?incident_id={inc_reset}", headers=auth_headers)
         after_state = target_client.get(f"/metrics/{inc_reset}").json()
         dur_reset = time.time() - t0
 

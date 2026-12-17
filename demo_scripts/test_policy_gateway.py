@@ -30,6 +30,7 @@ def run_tests():
     print("=== Aegis Policy Gateway Test Suite ===")
     
     client = TestClient(main.app)
+    auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
 
     # Test 1: read_logs -> auto-approve
     try:
@@ -49,7 +50,7 @@ def run_tests():
         data = resp.json()
         token = data.get("token")
         if resp.status_code == 200 and data.get("verdict") == "needs-approval" and token:
-            confirm_resp = client.post(f"/confirm/{token}")
+            confirm_resp = client.post(f"/confirm/{token}", headers=auth_headers)
             c_data = confirm_resp.json()
             if confirm_resp.status_code == 200 and c_data.get("result") == "approved":
                 print("[PASS] Case 2: restart_service -> needs-approval & confirm -> approved")
@@ -94,7 +95,7 @@ def run_tests():
         token = data.get("token")
         if resp.status_code == 200 and data.get("verdict") == "needs-approval" and token:
             time.sleep(0.25)
-            confirm_resp = client.post(f"/confirm/{token}")
+            confirm_resp = client.post(f"/confirm/{token}", headers=auth_headers)
             c_data = confirm_resp.json()
             if confirm_resp.status_code == 200 and c_data.get("result") == "expired":
                 print("[PASS] Case 5: throttle_process -> needs-approval & confirm after TTL -> expired")
@@ -114,7 +115,7 @@ def run_tests():
         data = resp.json()
         token = data.get("token")
         if resp.status_code == 200 and data.get("verdict") == "needs-approval" and data.get("deciding_rule") == "risky-needs-approval" and token:
-            confirm_resp = client.post(f"/confirm/{token}")
+            confirm_resp = client.post(f"/confirm/{token}", headers=auth_headers)
             c_data = confirm_resp.json()
             if confirm_resp.status_code == 200 and c_data.get("result") == "approved":
                 print("[PASS] Case 6: replace_instance -> needs-approval & confirm -> approved")
@@ -132,7 +133,7 @@ def run_tests():
         data = resp.json()
         token = data.get("token")
         if resp.status_code == 200 and data.get("verdict") == "needs-approval" and data.get("deciding_rule") == "risky-needs-approval" and token:
-            confirm_resp = client.post(f"/confirm/{token}")
+            confirm_resp = client.post(f"/confirm/{token}", headers=auth_headers)
             c_data = confirm_resp.json()
             if confirm_resp.status_code == 200 and c_data.get("result") == "approved":
                 print("[PASS] Case 7: rollback_deploy -> needs-approval & confirm -> approved")

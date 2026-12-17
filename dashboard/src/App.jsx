@@ -15,6 +15,7 @@ function App() {
   const [wsConnected, setWsConnected] = useState(false)
   const [globalWsConnected, setGlobalWsConnected] = useState(false)
   const [reconnecting, setReconnecting] = useState(false)
+  const [approvalKey, setApprovalKey] = useState('')
 
   // Trigger form state
   const [triggerId, setTriggerId] = useState(`inc-p5-${Math.floor(Math.random() * 8999 + 1000)}`)
@@ -201,9 +202,15 @@ function App() {
     try {
       // 1. Inject fault into target system API (port 8003)
       try {
-        await fetch(`${TARGET_SYS_API}/faults/${faultType}?incident_id=${triggerId}`, {
-          method: 'POST'
+        const faultRes = await fetch(`${TARGET_SYS_API}/faults/${faultType}?incident_id=${triggerId}`, {
+          method: 'POST',
+          headers: { 'X-Aegis-Key': approvalKey }
         })
+        if (!faultRes.ok) {
+          const err = await faultRes.json().catch(() => ({}))
+          alert(`Fault injection failed (${faultRes.status}): ${err.detail || 'Unauthorized'}`)
+          return
+        }
       } catch (fErr) {
         console.warn('Target system fault injection API call warning:', fErr)
       }
@@ -241,7 +248,8 @@ function App() {
 
     try {
       const res = await fetch(`${ORCH_API}/incidents/${selectedId}/confirm`, {
-        method: 'POST'
+        method: 'POST',
+        headers: { 'X-Aegis-Key': approvalKey }
       })
 
       if (res.ok) {
@@ -315,6 +323,18 @@ function App() {
           <span className="badge-tag">PHASE 5 LIVE COCKPIT</span>
         </div>
         <div className="status-indicators">
+          <div className="status-item">
+            <label htmlFor="aegis-approval-key">Approval Key:</label>
+            <input
+              id="aegis-approval-key"
+              type="password"
+              className="approval-key-input"
+              placeholder="X-Aegis-Key"
+              value={approvalKey}
+              onChange={(e) => setApprovalKey(e.target.value)}
+              autoComplete="off"
+            />
+          </div>
           <div className="status-item">
             <div className={`dot ${globalWsConnected && wsConnected ? 'connected' : 'disconnected'}`}></div>
             <span>WebSocket: {globalWsConnected && wsConnected ? 'LIVE CONNECTED' : 'RECONNECTING...'}</span>
@@ -532,10 +552,6 @@ function App() {
                       <span className="approval-label">Policy Rule:</span>
                       <span className="approval-val">{incidentState?.policy_verdict?.deciding_rule}</span>
                     </div>
-                    <div className="approval-item">
-                      <span className="approval-label">Approval Token:</span>
-                      <span className="approval-val">{incidentState?.approval_token}</span>
-                    </div>
                   </div>
                   <button className="btn-approve" onClick={handleConfirmApproval}>
                     ✅ APPROVE & EXECUTE REMEDIATION
@@ -596,13 +612,12 @@ function App() {
                 <th>Action Type</th>
                 <th>Verdict</th>
                 <th>Deciding Rule</th>
-                <th>Token</th>
               </tr>
             </thead>
             <tbody>
               {auditLogs.length === 0 ? (
                 <tr>
-                  <td colSpan="6" style={{ textAlign: 'center', color: '#9ca3af' }}>No audit log entries found</td>
+                  <td colSpan="5" style={{ textAlign: 'center', color: '#9ca3af' }}>No audit log entries found</td>
                 </tr>
               ) : (
                 auditLogs.map((row) => (
@@ -616,7 +631,6 @@ function App() {
                       </span>
                     </td>
                     <td>{row.deciding_rule}</td>
-                    <td style={{ fontSize: '0.75rem', color: '#9ca3af' }}>{row.token || '-'}</td>
                   </tr>
                 ))
               )}

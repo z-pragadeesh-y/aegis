@@ -35,6 +35,7 @@ def wait_for_incident_data(client: TestClient, incident_id: str, check_fn, timeo
 def run_phase3_tests():
     print("=== Aegis Phase 3 Test Suite ===", flush=True)
     client = TestClient(orch_main.app)
+    auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
     passed = 0
     total = 8
     ts = int(time.time())
@@ -96,13 +97,12 @@ def run_phase3_tests():
             
             data = wait_for_incident_data(client, inc_id_2, lambda d: d.get("status") in ("awaiting_approval", "failed"), timeout=60.0)
             inc_id = data.get("incident_id")
-            token = data.get("approval_token")
             init_status = data.get("status")
 
-            print(f"Initial Status: {init_status}, Token: {token}", flush=True)
+            print(f"Initial Status: {init_status}", flush=True)
 
-            if init_status == "awaiting_approval" and token:
-                confirm_resp = client.post(f"/incidents/{inc_id}/confirm")
+            if init_status == "awaiting_approval":
+                confirm_resp = client.post(f"/incidents/{inc_id}/confirm", headers=auth_headers)
                 c_data = wait_for_incident_data(client, inc_id, lambda d: d.get("status") in ("done", "failed"), timeout=60.0)
                 final_status = c_data.get("status")
                 postmortem = c_data.get("postmortem") or ""
@@ -226,7 +226,7 @@ def run_phase3_tests():
             req_a = {"incident_id": inc_a, "description": f"Critical memory leak on alpha service {ts}", "desired_action_type": "restart_service"}
             resp_a = client.post("/incidents", json=req_a)
             data_a = wait_for_incident_data(client, inc_a, lambda d: d.get("status") == "awaiting_approval", timeout=60.0)
-            confirm_a = client.post(f"/incidents/{inc_a}/confirm")
+            confirm_a = client.post(f"/incidents/{inc_a}/confirm", headers=auth_headers)
             wait_for_incident_data(client, inc_a, lambda d: d.get("status") == "done", timeout=60.0)
             
             alpha_state = read_state(inc_a)
@@ -290,7 +290,7 @@ def run_phase3_tests():
             # Wait until incident reaches awaiting_approval
             wait_for_incident_data(client, inc_id, lambda d: d.get("status") == "awaiting_approval", timeout=60.0)
 
-            confirm_resp = client.post(f"/incidents/{inc_id}/confirm")
+            confirm_resp = client.post(f"/incidents/{inc_id}/confirm", headers=auth_headers)
             wait_for_incident_data(client, inc_id, lambda d: d.get("status") == "done", timeout=60.0)
             stop_polling.set()
             poll_thread.join()

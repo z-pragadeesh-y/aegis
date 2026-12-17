@@ -100,13 +100,13 @@ def run_phase2_tests():
             client.post("/incidents", json=req)
             data = wait_for_incident_data(client, risky_inc_id, lambda d: d.get("status") in ("awaiting_approval", "failed"), timeout=60.0)
             inc_id = data.get("incident_id")
-            token = data.get("approval_token")
             status = data.get("status")
+            auth_headers = {"X-Aegis-Key": os.getenv("AEGIS_APPROVAL_KEY", "")}
             
-            print(f"Initial Status: {status}, Token: {token}")
+            print(f"Initial Status: {status}")
 
-            if status == "awaiting_approval" and token:
-                confirm_resp = client.post(f"/incidents/{inc_id}/confirm")
+            if status == "awaiting_approval":
+                confirm_resp = client.post(f"/incidents/{inc_id}/confirm", headers=auth_headers)
                 c_data = wait_for_incident_data(client, inc_id, lambda d: d.get("status") in ("done", "failed"), timeout=60.0)
                 print(f"Confirm Status Code: {confirm_resp.status_code}, Final Status: {c_data.get('status')}")
                 
