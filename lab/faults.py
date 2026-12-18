@@ -57,10 +57,15 @@ def inject_fault(
     severity: float = 1.0,
     target: Optional[str] = None,
     wait_seconds: float = 20.0,
+    service: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Inject one of the 6 real lab faults via Docker SDK / container loopback exec."""
     if fault_type not in LAB_FAULTS:
         raise ValueError(f"Unknown lab fault '{fault_type}'. Valid faults: {LAB_FAULTS}")
+
+    chosen_service = service or target
+    if chosen_service is not None and chosen_service not in ("web", "orders", "store"):
+        raise ValueError(f"Unknown service '{chosen_service}'. Valid services: ('web', 'orders', 'store')")
 
     sev = max(0.1, min(float(severity), 2.0))
     t0 = time.perf_counter()
@@ -69,7 +74,7 @@ def inject_fault(
     client = get_docker_client()
     try:
         if fault_type == "memory_leak":
-            svc = target or "orders"
+            svc = chosen_service or "orders"
             exec_admin(client, svc, "/admin/noise", {"count": random.randint(1, 3)})
             exec_admin(client, svc, "/admin/memory_leak", {"severity": sev})
             container = get_service_container(client, svc)
@@ -90,7 +95,7 @@ def inject_fault(
             return {"status": "injected", "target": svc, "inject_seconds": elapsed, "oom_triggered": oom_triggered}
 
         if fault_type == "cpu_burn":
-            svc = target or "orders"
+            svc = chosen_service or "orders"
             exec_admin(client, svc, "/admin/noise", {"count": random.randint(1, 3)})
             exec_admin(client, svc, "/admin/cpu_burn", {"severity": sev})
             time.sleep(1.8)
@@ -99,7 +104,7 @@ def inject_fault(
             return {"status": "injected", "target": svc, "inject_seconds": elapsed}
 
         if fault_type == "slow_dependency":
-            svc = "store"
+            svc = chosen_service or "store"
             exec_admin(client, svc, "/admin/noise", {"count": random.randint(1, 3)})
             exec_admin(client, svc, "/admin/slow_dependency", {"severity": sev})
             time.sleep(2.2)
@@ -108,24 +113,26 @@ def inject_fault(
             return {"status": "injected", "target": svc, "inject_seconds": elapsed}
 
         if fault_type == "dependency_crash":
-            svc = "store"
-            orders_ctr = get_service_container(client, "orders")
-            if orders_ctr is not None and orders_ctr.status == "running":
-                exec_admin(client, "orders", "/admin/noise", {"count": random.randint(1, 2)})
-            store_ctr = get_service_container(client, svc)
-            if store_ctr is None:
-                raise RuntimeError("store container not found")
-            store_ctr.stop(timeout=2)
+            svc = chosen_service or "store"
+            caller = "web" if svc == "orders" else "orders"
+            caller_ctr = get_service_container(client, caller)
+            if caller_ctr is not None and caller_ctr.status == "running":
+                exec_admin(client, caller, "/admin/noise", {"count": random.randint(1, 2)})
+            target_ctr = get_service_container(client, svc)
+            if target_ctr is None:
+                raise RuntimeError(f"{svc} container not found")
+            target_ctr.stop(timeout=2)
             time.sleep(1.5)
             elapsed = round(time.perf_counter() - t0, 3)
             _record_ground_truth(fault_type, svc, sev, elapsed)
             return {"status": "injected", "target": svc, "inject_seconds": elapsed}
 
         if fault_type == "network_partition":
-            svc = target or "orders"
-            web_ctr = get_service_container(client, "web")
-            if web_ctr is not None and web_ctr.status == "running":
-                exec_admin(client, "web", "/admin/noise", {"count": random.randint(1, 2)})
+            svc = chosen_service or "orders"
+            caller = "orders" if svc == "store" else "web"
+            caller_ctr = get_service_container(client, caller)
+            if caller_ctr is not None and caller_ctr.status == "running":
+                exec_admin(client, caller, "/admin/noise", {"count": random.randint(1, 2)})
             ctr = get_service_container(client, svc)
             if ctr is None:
                 raise RuntimeError(f"{svc} container not found")
@@ -137,7 +144,7 @@ def inject_fault(
             return {"status": "injected", "target": svc, "inject_seconds": elapsed}
 
         if fault_type == "bad_deploy":
-            svc = "orders"
+            svc = chosen_service or "orders"
             bug_rate = max(0.25, min(1.0, sev))
             run_compose(
                 ["up", "-d", "--force-recreate", "--no-deps", "orders"],

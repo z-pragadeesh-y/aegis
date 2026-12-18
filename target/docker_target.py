@@ -22,8 +22,8 @@ class DockerTarget(TargetBackend):
     def inject_fault(self, fault_type: str, incident_id: str = "default", **kwargs: Any) -> Dict[str, Any]:
         _ = incident_id
         severity = float(kwargs.get("severity", 1.0))
-        target = kwargs.get("target")
-        return lab_inject_fault(fault_type=fault_type, severity=severity, target=target)
+        service = kwargs.get("service") or kwargs.get("target")
+        return lab_inject_fault(fault_type=fault_type, severity=severity, service=service)
 
     def reset(self, incident_id: str = "default") -> Dict[str, Any]:
         _ = incident_id
