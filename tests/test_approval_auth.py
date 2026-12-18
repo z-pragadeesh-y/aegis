@@ -67,7 +67,7 @@ def test_unset_and_empty_key_fail_closed(clients, monkeypatch):
 
         eval_r = gw_client.post(
             "/evaluate",
-            json={"action_type": "restart_service", "payload": {"target": "checkout"}},
+            json={"action_type": "restart_service", "payload": {"target": "orders"}},
         )
         assert eval_r.status_code == 200
         tok = eval_r.json()["token"]
@@ -90,7 +90,7 @@ def test_missing_and_wrong_key_rejected_without_forwarding(clients, monkeypatch)
 
     eval_r = gw_client.post(
         "/evaluate",
-        json={"action_type": "rollback_deploy", "payload": {"target": "checkout"}},
+        json={"action_type": "rollback_deploy", "payload": {"target": "orders"}},
     )
     assert eval_r.status_code == 200
     direct_tok = eval_r.json()["token"]
@@ -129,7 +129,7 @@ def test_valid_key_accepted_on_target_and_gateway(clients, monkeypatch):
 
     eval_r = gw_client.post(
         "/evaluate",
-        json={"action_type": "rollback_deploy", "payload": {"target": "checkout"}},
+        json={"action_type": "rollback_deploy", "payload": {"target": "orders"}},
     )
     assert eval_r.status_code == 200
     tok = eval_r.json()["token"]
@@ -193,7 +193,7 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
     fake_diag = DetectiveDiagnosis(root_cause="Simulated CPU spike", confidence=0.95)
     fake_action = RemediatorAction(
         action_type="throttle_process",
-        target="checkout-api",
+        target="orders",
         reasoning="Throttle runaway worker process safely",
     )
     fake_ver = VerifierResult(resolved=True, summary="Metrics healthy", confidence=0.98)

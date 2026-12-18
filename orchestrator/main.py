@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 from target_system.stub_metrics import get_current_metrics
+from target import get_target
 from agents.llm import get_last_model_used
 from agents.detective import analyze_incident, DetectiveDiagnosis
 from agents.remediator import propose_remediation, submit_to_policy_gateway, RemediatorAction
@@ -50,6 +51,7 @@ class IncidentState(BaseModel):
     diagnosis: Optional[Dict[str, Any]] = None
     proposed_action: Optional[Dict[str, Any]] = None
     policy_verdict: Optional[Dict[str, Any]] = None
+    verification: Optional[Dict[str, Any]] = None
     postmortem: Optional[str] = None
     event_log: List[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -175,66 +177,124 @@ def log_event(state: IncidentState, message: str):
 
 def execute_remediation_and_verify(state: IncidentState, start_time: Optional[float] = None):
     """
-    Handles sandboxed execution, pre/post metrics verification, postmortem generation,
+    Handles remediation execution, pre/post metrics verification, postmortem generation,
     terminal state resolution, and storing successful resolutions in Memory Engine.
     """
     if start_time is None:
         start_time = time.time()
 
     action_dict = state.proposed_action or {}
-    action_type = action_dict.get("action_type", "")
+    try:
+        validated_action = RemediatorAction(**action_dict)
+    except Exception as e:
+        log_event(state, f"Action schema rejected before executor: {e}")
+        state.status = IncidentStatus.failed
+        return
+
+    action_type = validated_action.action_type
+    target_service = validated_action.target
+    action_params = validated_action.params
+    backend = get_target()
+    is_docker_target = backend.backend_name == "docker"
 
     # 1. Set status to executing_action
     state.status = IncidentStatus.executing_action
-    log_event(state, f"Starting sandboxed execution for action '{action_type}'")
+    log_event(state, f"Starting execution for action '{action_type}' on target '{target_service}' (backend={backend.backend_name})")
 
     # 2. Pre-execution metrics snapshot
     try:
-        before_metrics = get_current_metrics(state.incident_id)
+        before_metrics = backend.observe(state.incident_id) if is_docker_target else get_current_metrics(state.incident_id)
         log_event(state, f"Pre-execution metrics snapshot: status='{before_metrics.get('status')}', cpu={before_metrics.get('cpu_percent')}%, err={before_metrics.get('error_rate')}")
     except Exception as e:
         log_event(state, f"Failed to snapshot pre-execution metrics: {e}")
         state.status = IncidentStatus.failed
         return
 
-    # 3. Call sandboxed executor
-    exec_res = execute_action_in_sandbox(action_type, incident_id=state.incident_id)
-    sandbox_mode = exec_res.get("mode", (os.getenv("AEGIS_SANDBOX_MODE") or "docker").strip().lower())
-    if not exec_res.get("success"):
-        err_msg = exec_res.get("error", "Unknown sandbox error")
-        log_event(state, f"Sandboxed execution failed (mode={sandbox_mode}): {err_msg}")
-        state.status = IncidentStatus.failed
-        return
-
-    log_event(state, f"Sandboxed execution completed successfully (mode={sandbox_mode}, exit_code=0)")
-
-    # 4. Set status to verifying & invoke Verifier
-    state.status = IncidentStatus.verifying
-    verifier_llm_on = is_verifier_llm_enabled()
-    if verifier_llm_on:
-        log_event(state, "Snapshotting post-execution metrics and invoking Verifier Agent (AEGIS_VERIFIER_LLM=1)")
-    else:
-        log_event(state, "Snapshotting post-execution metrics and running deterministic Verifier check (0 LLM calls)")
-    try:
-        after_metrics = get_current_metrics(state.incident_id)
-        log_event(state, f"Post-execution metrics snapshot: status='{after_metrics.get('status')}', cpu={after_metrics.get('cpu_percent')}%, err={after_metrics.get('error_rate')}")
-
-        if verifier_llm_on:
-            llm_call_counters["verifier_calls"] += 1
-        verifier_res: VerifierResult = verify_remediation(
-            action_type=action_type,
-            before_metrics=before_metrics,
-            after_metrics=after_metrics
-        )
-        verifier_model = get_last_model_used() or ("llm" if verifier_llm_on else "deterministic")
+    # 3. Execute action via DockerTarget (host-side) or SimTarget sandbox
+    if is_docker_target:
+        try:
+            exec_res = backend.execute_action(
+                action_type=action_type,
+                target=target_service,
+                params=action_params,
+                incident_id=state.incident_id,
+            )
+        except Exception as e:
+            log_event(state, f"DockerTarget execution failed: {e}")
+            state.status = IncidentStatus.failed
+            return
+        if not exec_res.get("success"):
+            err_msg = exec_res.get("error", "Unknown DockerTarget error")
+            log_event(state, f"DockerTarget execution failed: {err_msg}")
+            state.status = IncidentStatus.failed
+            return
         log_event(
             state,
-            f"Verifier result (model={verifier_model}): resolved={verifier_res.resolved}, confidence={verifier_res.confidence}, summary='{verifier_res.summary}'"
+            f"DockerTarget execution completed on '{target_service}' (container={exec_res.get('container_id')}, reversible={exec_res.get('reversible')})"
         )
-    except Exception as e:
-        log_event(state, f"Verifier Agent failed: {e}")
-        state.status = IncidentStatus.failed
-        return
+    else:
+        exec_res = execute_action_in_sandbox(action_type, incident_id=state.incident_id)
+        sandbox_mode = exec_res.get("mode", (os.getenv("AEGIS_SANDBOX_MODE") or "docker").strip().lower())
+        if not exec_res.get("success"):
+            err_msg = exec_res.get("error", "Unknown sandbox error")
+            log_event(state, f"Sandboxed execution failed (mode={sandbox_mode}): {err_msg}")
+            state.status = IncidentStatus.failed
+            return
+        log_event(state, f"Sandboxed execution completed successfully (mode={sandbox_mode}, exit_code=0)")
+
+    # 4. Set status to verifying & run verification
+    state.status = IncidentStatus.verifying
+    if is_docker_target:
+        log_event(state, "Running independent stability verification (no LLM calls)")
+        try:
+            ver_res = backend.verify_and_maybe_rollback(exec_res=exec_res, before_metrics=before_metrics)
+            state.verification = {k: v for k, v in ver_res.items() if k != "after_metrics"}
+            after_metrics = ver_res.get("after_metrics") or before_metrics
+            outcome = ver_res.get("outcome", "not_recovered")
+            verifier_res = VerifierResult(
+                resolved=(outcome == "recovered"),
+                summary=(
+                    f"Independent stability outcome={outcome}, samples={ver_res.get('samples_checked')}, "
+                    f"time_to_recover={ver_res.get('time_to_recover_seconds')}s, "
+                    f"rolled_back={ver_res.get('rolled_back')}, "
+                    f"note={ver_res.get('rollback_note') or 'none'}"
+                ),
+                confidence=1.0 if outcome == "recovered" else 0.0,
+            )
+            log_event(
+                state,
+                f"Independent verifier result: outcome={outcome}, rolled_back={ver_res.get('rolled_back')}, summary='{verifier_res.summary}'"
+            )
+        except Exception as e:
+            log_event(state, f"Independent verification failed: {e}")
+            state.status = IncidentStatus.failed
+            return
+    else:
+        verifier_llm_on = is_verifier_llm_enabled()
+        if verifier_llm_on:
+            log_event(state, "Snapshotting post-execution metrics and invoking Verifier Agent (AEGIS_VERIFIER_LLM=1)")
+        else:
+            log_event(state, "Snapshotting post-execution metrics and running deterministic Verifier check (0 LLM calls)")
+        try:
+            after_metrics = get_current_metrics(state.incident_id)
+            log_event(state, f"Post-execution metrics snapshot: status='{after_metrics.get('status')}', cpu={after_metrics.get('cpu_percent')}%, err={after_metrics.get('error_rate')}")
+
+            if verifier_llm_on:
+                llm_call_counters["verifier_calls"] += 1
+            verifier_res = verify_remediation(
+                action_type=action_type,
+                before_metrics=before_metrics,
+                after_metrics=after_metrics
+            )
+            verifier_model = get_last_model_used() or ("llm" if verifier_llm_on else "deterministic")
+            log_event(
+                state,
+                f"Verifier result (model={verifier_model}): resolved={verifier_res.resolved}, confidence={verifier_res.confidence}, summary='{verifier_res.summary}'"
+            )
+        except Exception as e:
+            log_event(state, f"Verifier Agent failed: {e}")
+            state.status = IncidentStatus.failed
+            return
 
     # 5. Set status to communicating & invoke Communicator
     state.status = IncidentStatus.communicating
@@ -292,13 +352,18 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
     """
     start_time = time.time()
 
-    # 1. Pull telemetry metrics from target system
+    # 1. Pull telemetry metrics from target backend
     try:
-        log_event(state, "Pulling telemetry metrics from target_system/stub_metrics.py")
-        metrics = get_current_metrics(state.incident_id)
+        backend = get_target()
+        if backend.backend_name == "docker":
+            log_event(state, "Observing telemetry snapshot via DockerTarget (observe_lab)")
+            metrics = backend.observe(state.incident_id)
+        else:
+            log_event(state, "Pulling telemetry metrics from target_system/stub_metrics.py")
+            metrics = get_current_metrics(state.incident_id)
         state.metrics = metrics
     except Exception as e:
-        log_event(state, f"Failed to pull stub metrics: {e}")
+        log_event(state, f"Failed to pull target metrics: {e}")
         state.status = IncidentStatus.failed
         return
 

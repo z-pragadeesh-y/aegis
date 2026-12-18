@@ -32,7 +32,7 @@ def test_read_logs_auto_approved(gw_client):
 def test_restart_service_needs_approval_and_confirm_approves(gw_client):
     resp = gw_client.post(
         "/evaluate",
-        json={"action_type": "restart_service", "payload": {"service": "payment"}},
+        json={"action_type": "restart_service", "payload": {"target": "orders", "service": "payment"}},
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -73,7 +73,7 @@ def test_throttle_process_token_expires_after_ttl(gw_client, monkeypatch):
     monkeypatch.setattr(gw_main, "APPROVAL_TOKEN_TTL_SECONDS", 0.1)
     resp = gw_client.post(
         "/evaluate",
-        json={"action_type": "throttle_process", "payload": {"pid": 1234}},
+        json={"action_type": "throttle_process", "payload": {"target": "orders", "pid": 1234}},
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -92,7 +92,7 @@ def test_throttle_process_token_expires_after_ttl(gw_client, monkeypatch):
 def test_replace_instance_needs_approval_and_confirms(gw_client):
     resp = gw_client.post(
         "/evaluate",
-        json={"action_type": "replace_instance", "payload": {"instance_id": "inst-123"}},
+        json={"action_type": "replace_instance", "payload": {"target": "store", "instance_id": "inst-123"}},
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -111,7 +111,7 @@ def test_replace_instance_needs_approval_and_confirms(gw_client):
 def test_rollback_deploy_needs_approval_and_confirms(gw_client):
     resp = gw_client.post(
         "/evaluate",
-        json={"action_type": "rollback_deploy", "payload": {"target_app": "checkout-api"}},
+        json={"action_type": "rollback_deploy", "payload": {"target": "orders", "target_app": "checkout-api"}},
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -132,3 +132,15 @@ def test_expression_evaluator_blocks_disallowed_ast_node():
     context = {"action": {"type": "read_logs"}}
     with pytest.raises(ExpressionSecurityError):
         evaluate_condition(malicious_condition, context)
+
+
+def test_unknown_and_loadgen_targets_denied_by_gateway(gw_client):
+    for bad_target in ("loadgen", "unknown-svc", ""):
+        resp = gw_client.post(
+            "/evaluate",
+            json={"action_type": "restart_service", "payload": {"target": bad_target}},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["verdict"] == "deny"
+        assert data["deciding_rule"] == "unknown-target-deny"

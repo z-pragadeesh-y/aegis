@@ -40,14 +40,15 @@ def _calc_stats(stats: Dict[str, Any], attrs: Dict[str, Any]) -> Dict[str, float
     )
     host_cfg = attrs.get("HostConfig") or {}
     nano_cpus = float(host_cfg.get("NanoCpus") or 500_000_000)
-    quota_cpus = max(nano_cpus / 1_000_000_000.0, 0.1)
+    cap_cpus = max(nano_cpus / 1_000_000_000.0, 0.01)
+    provisioned_cpus = max(0.5, cap_cpus)
 
     cpu_pct = 0.0
     cpu_delta = cpu_usage - pre_usage
     sys_delta = sys_cpu - pre_sys
     if cpu_delta > 0 and sys_delta > 0:
         host_cpu_pct = (cpu_delta / sys_delta) * online_cpus * 100.0
-        cpu_pct = round(min(max(host_cpu_pct / quota_cpus, 0.0), 100.0), 2)
+        cpu_pct = round(min(max(host_cpu_pct / provisioned_cpus, 0.0), 100.0), 2)
 
     mem_stats = stats.get("memory_stats") or {}
     raw_usage = float(mem_stats.get("usage", 0) or 0)
@@ -62,6 +63,7 @@ def _calc_stats(stats: Dict[str, Any], attrs: Dict[str, Any]) -> Dict[str, float
 
     return {
         "cpu_percent": cpu_pct,
+        "cpu_cap": round(cap_cpus, 2),
         "memory_percent": mem_pct,
         "memory_mb": round(rss_usage / (1024.0 * 1024.0), 2),
         "memory_limit_mb": round(mem_limit / (1024.0 * 1024.0), 2),
@@ -98,9 +100,12 @@ def _probe_health(service: str) -> Dict[str, Any]:
                 pass
 
 
-def _parse_recent_logs(container, tail: int = 25) -> Dict[str, Any]:
+def _parse_recent_logs(container, tail: int = 25, since_ts: Optional[int] = None) -> Dict[str, Any]:
     try:
-        raw = container.logs(tail=tail).decode("utf-8", errors="replace")
+        log_kwargs: Dict[str, Any] = {"tail": tail}
+        if since_ts is not None:
+            log_kwargs["since"] = int(since_ts)
+        raw = container.logs(**log_kwargs).decode("utf-8", errors="replace")
     except Exception:
         return {
             "recent_log_lines": [],
@@ -138,7 +143,7 @@ def _parse_recent_logs(container, tail: int = 25) -> Dict[str, Any]:
     }
 
 
-def _observe_one_service(client, service: str) -> Dict[str, Any]:
+def _observe_one_service(client, service: str, since_ts: Optional[int] = None) -> Dict[str, Any]:
     container = get_service_container(client, service)
     if container is None:
         return {
@@ -184,7 +189,7 @@ def _observe_one_service(client, service: str) -> Dict[str, Any]:
         res = {"cpu_percent": 0.0, "memory_percent": 0.0, "memory_mb": 0.0, "memory_limit_mb": 128.0}
         probe = {"health_ok": False, "health_status_code": None, "health_latency_ms": None}
 
-    logs_info = _parse_recent_logs(container)
+    logs_info = _parse_recent_logs(container, since_ts=since_ts)
 
     return {
         "state": status_str,
@@ -198,14 +203,14 @@ def _observe_one_service(client, service: str) -> Dict[str, Any]:
     }
 
 
-def observe_lab(client=None) -> Dict[str, Any]:
+def observe_lab(client=None, since_ts: Optional[int] = None) -> Dict[str, Any]:
     """Capture a single JSON observability snapshot across all 4 lab services."""
     owns_client = client is None
     cli = client or get_docker_client()
     try:
         services_data: Dict[str, Dict[str, Any]] = {}
         with ThreadPoolExecutor(max_workers=len(SERVICES)) as pool:
-            futures = {svc: pool.submit(_observe_one_service, cli, svc) for svc in SERVICES}
+            futures = {svc: pool.submit(_observe_one_service, cli, svc, since_ts) for svc in SERVICES}
             for svc, fut in futures.items():
                 services_data[svc] = fut.result()
 

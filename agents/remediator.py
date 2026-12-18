@@ -39,6 +39,15 @@ def extract_action_types_from_condition(condition_str: str) -> List[str]:
         tree = ast.parse(condition_str, mode="eval")
         for node in ast.walk(tree):
             if isinstance(node, ast.Compare):
+                # Extract action names ONLY when comparing against action.type (not payload targets)
+                is_action_type = (
+                    isinstance(node.left, ast.Attribute)
+                    and isinstance(node.left.value, ast.Name)
+                    and node.left.value.id == "action"
+                    and node.left.attr == "type"
+                )
+                if not is_action_type:
+                    continue
                 for comp in node.comparators:
                     if isinstance(comp, (ast.List, ast.Tuple)):
                         for elt in comp.elts:
@@ -117,10 +126,14 @@ def load_valid_action_types(rules_file_path: Optional[str] = None) -> List[str]:
         return fallback_actions
 
 
+ALLOWED_TARGETS = ("web", "orders", "store")
+
+
 class RemediatorAction(BaseModel):
     action_type: str
     target: str
     reasoning: str
+    params: Dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("action_type")
     def validate_action_type(cls, v):
@@ -129,11 +142,30 @@ class RemediatorAction(BaseModel):
             raise ValueError(f"action_type '{v}' is not in policy_gateway rules: {valid}")
         return v
 
-    @field_validator("target", "reasoning")
+    @field_validator("target")
+    def validate_target_service(cls, v):
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("target must be a non-empty string")
+        norm = v.strip().lower()
+        if norm not in ALLOWED_TARGETS:
+            raise ValueError(
+                f"Invalid target '{v}': must be one of {list(ALLOWED_TARGETS)} (never 'loadgen')"
+            )
+        return norm
+
+    @field_validator("reasoning")
     def validate_non_empty(cls, v):
         if not v or not v.strip():
             raise ValueError("Field must be a non-empty string")
         return v.strip()
+
+    @field_validator("params", mode="before")
+    def normalize_params(cls, v):
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("params must be a dictionary if provided")
+        return v
 
 
 def propose_remediation(
@@ -157,7 +189,8 @@ def propose_remediation(
             },
             "target": {
                 "type": "string",
-                "description": "Target service or resource to remediate",
+                "enum": list(ALLOWED_TARGETS),
+                "description": "Target service to remediate (one of web, orders, store; never loadgen)",
             },
             "reasoning": {
                 "type": "string",
@@ -178,7 +211,8 @@ def propose_remediation(
         f"{hint_str}"
         f"{ACTION_CATALOG}\n\n"
         f"Allowed action_type values: {valid_actions}.\n"
-        "Select the single least-disruptive action that fixes the diagnosed symptom. "
+        f"Allowed target services: {list(ALLOWED_TARGETS)} (never target 'loadgen').\n"
+        "Select the single least-disruptive action and target service that fixes the diagnosed symptom. "
         "Provide action_type, target, and reasoning."
     )
 
@@ -186,7 +220,7 @@ def propose_remediation(
         agent_name="Remediator Agent",
         system_prompt=(
             f"You are a specialist SRE Remediator agent. Output JSON with fields: "
-            f"action_type (one of {valid_actions}), target (string), reasoning (string)."
+            f"action_type (one of {valid_actions}), target (one of {list(ALLOWED_TARGETS)}), reasoning (string)."
         ),
         user_prompt=prompt,
         schema_name="remediator_action",
@@ -205,6 +239,7 @@ def submit_to_policy_gateway(action: RemediatorAction, gateway_url: str = GATEWA
         "payload": {
             "target": action.target,
             "reasoning": action.reasoning,
+            "params": action.params,
         },
     }
     resp = httpx.post(f"{gateway_url}/evaluate", json=payload, timeout=10.0)

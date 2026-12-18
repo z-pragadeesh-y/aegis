@@ -1,7 +1,8 @@
 """SimTarget backend wrapping the existing file-backed target_system simulator unchanged."""
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
+from sandbox.executor import execute_action_in_sandbox
 from target.base import TargetBackend
 from target_system.faults import (
     inject_cpu_pressure,
@@ -41,3 +42,13 @@ class SimTarget(TargetBackend):
 
     def available_faults(self) -> List[str]:
         return list(_SIM_FAULT_HANDLERS.keys())
+
+    def execute_action(
+        self,
+        action_type: str,
+        target: str,
+        params: Optional[Dict[str, Any]] = None,
+        incident_id: str = "default",
+    ) -> Dict[str, Any]:
+        _ = (target, params)
+        return execute_action_in_sandbox(action_type, incident_id=incident_id)

@@ -61,6 +61,7 @@ def reset_lab(timeout_sec: float = 45.0) -> Dict[str, Any]:
             try:
                 chk = httpx.get(f"http://127.0.0.1:{SERVICE_HOST_PORTS['web']}/checkout", timeout=2.0)
                 if chk.status_code == 200:
+                    time.sleep(1.0)
                     from lab.observe import observe_lab
 
                     snap = observe_lab()

@@ -95,7 +95,7 @@ def test_concurrent_confirm_atomic_and_gateway_tokens_threadsafe(safety_clients)
         patch("orchestrator.main.analyze_incident", return_value=DetectiveDiagnosis(root_cause="CPU", confidence=0.9)),
         patch(
             "orchestrator.main.propose_remediation",
-            return_value=RemediatorAction(action_type="throttle_process", target="svc", reasoning="r"),
+            return_value=RemediatorAction(action_type="throttle_process", target="orders", reasoning="r"),
         ),
         patch(
             "orchestrator.main.verify_remediation",
@@ -235,7 +235,7 @@ def test_docker_mode_no_fallback_timeout_cleanup_and_hash_rebuild(safety_clients
         incident_id=inc_nodock,
         description="Mode log test",
         status=orch_main.IncidentStatus.awaiting_approval,
-        proposed_action={"action_type": "restart_service", "target": "svc", "reasoning": "r"},
+        proposed_action={"action_type": "restart_service", "target": "orders", "reasoning": "r"},
     )
     with patch("docker.from_env", side_effect=RuntimeError("daemon down")):
         orch_main.execute_remediation_and_verify(st_mode_log)
@@ -246,7 +246,7 @@ def test_docker_mode_no_fallback_timeout_cleanup_and_hash_rebuild(safety_clients
         incident_id=inc_nodock,
         description="Host mode log test",
         status=orch_main.IncidentStatus.awaiting_approval,
-        proposed_action={"action_type": "restart_service", "target": "svc", "reasoning": "r"},
+        proposed_action={"action_type": "restart_service", "target": "orders", "reasoning": "r"},
     )
     monkeypatch.setenv("AEGIS_SANDBOX_MODE", "host")
     with (

@@ -1,7 +1,7 @@
 """Abstract target backend interface for Aegis (SimTarget vs DockerTarget)."""
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 class TargetBackend(ABC):
@@ -22,3 +22,13 @@ class TargetBackend(ABC):
     @abstractmethod
     def available_faults(self) -> List[str]:
         """List fault types supported by this backend."""
+
+    @abstractmethod
+    def execute_action(
+        self,
+        action_type: str,
+        target: str,
+        params: Optional[Dict[str, Any]] = None,
+        incident_id: str = "default",
+    ) -> Dict[str, Any]:
+        """Execute a validated remediation action against this target backend."""

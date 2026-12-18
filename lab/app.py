@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import json
 import os
 import random
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -69,6 +70,7 @@ class LabRuntimeState:
         self.circuit_open: bool = False
         self.consecutive_store_failures: int = 0
         self._leaked_buffers: list = []
+        self._cpu_procs: list = []
 
     def start_memory_leak(self, severity: float) -> None:
         sev = max(0.1, min(float(severity), 2.0))
@@ -100,12 +102,10 @@ class LabRuntimeState:
             self.cpu_workers_running = True
 
         worker_count = max(1, int(round(2 * sev)))
-
-        def _burn_loop(worker_id: int) -> None:
-            x = 0x1234567 + worker_id
-            while self.cpu_workers_running:
-                for _ in range(250_000):
-                    x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+        burn_code = "x = 1\nwhile True:\n    x = (x * 1664525 + 1013904223) & 0xFFFFFFFF\n"
+        for _ in range(worker_count):
+            proc = subprocess.Popen(["python", "-c", burn_code])
+            self._cpu_procs.append(proc)
 
         def _noise_loop() -> None:
             while self.cpu_workers_running:
@@ -113,8 +113,6 @@ class LabRuntimeState:
                 emit_random_noise(1, prefix="scheduler")
                 time.sleep(1.0)
 
-        for wid in range(worker_count):
-            threading.Thread(target=_burn_loop, args=(wid,), daemon=True, name=f"lab-cpu-{wid}").start()
         threading.Thread(target=_noise_loop, daemon=True, name="lab-cpu-noise").start()
 
     def set_slow_dependency(self, severity: float) -> None:

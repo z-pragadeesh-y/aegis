@@ -119,7 +119,7 @@ def test_no_incident_id_or_fault_name_leaks_to_detective(isolated_env):
         patch("orchestrator.main.analyze_incident", side_effect=spy_detective),
         patch(
             "orchestrator.main.propose_remediation",
-            return_value=RemediatorAction(action_type="throttle_process", target="svc", reasoning="r"),
+            return_value=RemediatorAction(action_type="throttle_process", target="orders", reasoning="r"),
         ),
         patch(
             "orchestrator.main.submit_to_policy_gateway",
@@ -186,7 +186,7 @@ def test_memory_recall_symptom_key_discrimination(isolated_env, monkeypatch):
         rem_res = memory_mod.remember(
             incident_id="mem-a",
             fault_signature=shared_desc,
-            action_taken={"action_type": "restart_service", "target": "checkout-v1", "reasoning": "OOM"},
+            action_taken={"action_type": "restart_service", "target": "orders", "reasoning": "OOM"},
             outcome="resolved",
             resolution_time_seconds=2.5,
             metrics=mem_metrics_a,
@@ -207,7 +207,7 @@ def test_memory_recall_symptom_key_discrimination(isolated_env, monkeypatch):
         memory_mod.remember(
             incident_id="legacy-old",
             fault_signature=legacy_sig,
-            action_taken={"action_type": "throttle_process", "target": "worker", "reasoning": "legacy"},
+            action_taken={"action_type": "throttle_process", "target": "orders", "reasoning": "legacy"},
             outcome="resolved",
             resolution_time_seconds=1.5,
             metrics=None,

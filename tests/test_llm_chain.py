@@ -231,7 +231,7 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
             )
         if "remediator" in sys_txt:
             return _make_completion(
-                json.dumps({"action_type": "throttle_process", "target": "checkout", "reasoning": "Throttle CPU"}),
+                json.dumps({"action_type": "throttle_process", "target": "orders", "reasoning": "Throttle CPU"}),
                 kwargs["model"],
             )
         if "communicator" in sys_txt:
