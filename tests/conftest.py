@@ -20,10 +20,19 @@ def pytest_configure(config):
     """Redirect SQLITE_DB_PATH and disable load_dotenv BEFORE any test module is imported."""
     global _BOOT_TMPDIR, _ORIG_ENV
     _BOOT_TMPDIR = tempfile.mkdtemp(prefix="aegis_pytest_boot_")
-    for k in ("SQLITE_DB_PATH", "AEGIS_APPROVAL_KEY", "AEGIS_SANDBOX_MODE", "QDRANT_URL"):
+    for k in (
+        "SQLITE_DB_PATH",
+        "AEGIS_APPROVAL_KEY",
+        "AEGIS_SANDBOX_MODE",
+        "QDRANT_URL",
+        "AEGIS_MODELS",
+        "AEGIS_VERIFIER_LLM",
+    ):
         _ORIG_ENV[k] = os.environ.get(k)
     os.environ["SQLITE_DB_PATH"] = os.path.join(_BOOT_TMPDIR, "boot_audit.db")
     os.environ.pop("AEGIS_APPROVAL_KEY", None)
+    os.environ.pop("AEGIS_MODELS", None)
+    os.environ.pop("AEGIS_VERIFIER_LLM", None)
 
     import dotenv
 
@@ -55,6 +64,9 @@ def isolated_env(tmp_path, monkeypatch):
     import target_system.stub_metrics as stub_metrics
     import sandbox.executor as executor
     import sandbox.execute_action as execute_action
+    import agents.llm as llm_mod
+
+    llm_mod.reset_llm_state()
 
     runtime_dir = tmp_path / "runtime"
     runtime_dir.mkdir(parents=True, exist_ok=True)

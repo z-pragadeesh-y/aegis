@@ -1,13 +1,12 @@
-import os
 import json
-import time
-from typing import Dict, Any, Optional
-from pydantic import BaseModel, Field, field_validator
-from dotenv import load_dotenv
-import groq
+import os
+from typing import Any, Dict, Optional
 
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-load_dotenv(os.path.join(ROOT_DIR, ".env"))
+import groq  # preserved so tests patching agents.verifier.groq.Groq affect shared helper
+from pydantic import BaseModel, Field, field_validator
+
+from agents.llm import call_structured_llm, set_last_model_used
+
 
 class VerifierResult(BaseModel):
     resolved: bool
@@ -20,113 +19,92 @@ class VerifierResult(BaseModel):
             raise ValueError("summary must be a non-empty string")
         return v.strip()
 
+
 VERIFIER_SCHEMA = {
     "type": "object",
     "properties": {
         "resolved": {
             "type": "boolean",
-            "description": "Whether the remediation action resolved the incident"
+            "description": "Whether the remediation action resolved the incident",
         },
         "summary": {
             "type": "string",
-            "description": "Brief human-readable explanation of the verification outcome"
+            "description": "Brief human-readable explanation of the verification outcome",
         },
         "confidence": {
             "type": "number",
             "minimum": 0.0,
             "maximum": 1.0,
-            "description": "Confidence score between 0.0 and 1.0"
-        }
+            "description": "Confidence score between 0.0 and 1.0",
+        },
     },
     "required": ["resolved", "summary", "confidence"],
-    "additionalProperties": False
+    "additionalProperties": False,
 }
 
-def verify_remediation(action_type: str, before_metrics: Dict[str, Any], after_metrics: Dict[str, Any], api_key: Optional[str] = None) -> VerifierResult:
-    """
-    Calls Groq (openai/gpt-oss-20b) to verify if the remediation action resolved the incident
-    by comparing before and after metrics. Applies a local deterministic sanity check safety net.
-    """
-    if not api_key:
-        api_key = os.getenv("GROQ_API_KEY")
-    if not api_key:
-        raise ValueError("GROQ_API_KEY environment variable is missing")
 
-    client = groq.Groq(api_key=api_key)
+def is_verifier_llm_enabled() -> bool:
+    """Return True only when AEGIS_VERIFIER_LLM=1 enables LLM explanation generation."""
+    return os.getenv("AEGIS_VERIFIER_LLM", "0").strip() == "1"
+
+
+def verify_remediation(
+    action_type: str,
+    before_metrics: Dict[str, Any],
+    after_metrics: Dict[str, Any],
+    api_key: Optional[str] = None,
+) -> VerifierResult:
+    """
+    Deterministically computes resolved=(after status == 'healthy').
+    LLM explanation call is off by default and enabled only when AEGIS_VERIFIER_LLM=1.
+    """
+    after_status = str(after_metrics.get("status", "")).strip().lower()
+    det_resolved = after_status == "healthy"
+
+    if not is_verifier_llm_enabled():
+        set_last_model_used("deterministic")
+        if det_resolved:
+            summary = (
+                f"Deterministic verification passed: '{action_type}' restored status='healthy' "
+                f"(cpu={after_metrics.get('cpu_percent')}%, err={after_metrics.get('error_rate')})."
+            )
+        else:
+            summary = (
+                f"Deterministic verification failed: after '{action_type}', "
+                f"status is '{after_status}' (not 'healthy')."
+            )
+        return VerifierResult(resolved=det_resolved, summary=summary, confidence=1.0)
 
     prompt = (
-        f"You are Verifier Agent in Aegis AI Incident Response Swarm.\n"
+        "You are Verifier Agent in Aegis AI Incident Response Swarm.\n"
         f"Executed Action: '{action_type}'\n"
         f"Before Metrics:\n{json.dumps(before_metrics, indent=2)}\n\n"
         f"After Metrics:\n{json.dumps(after_metrics, indent=2)}\n\n"
-        f"Determine if the incident is resolved. Output JSON matching the schema."
+        "Determine if the incident is resolved. Output JSON matching the schema."
     )
 
-    models_to_try = ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.6-27b"]
-    last_exception = None
-    parsed_res = None
+    llm_res = call_structured_llm(
+        agent_name="Verifier Agent",
+        system_prompt=(
+            "You are an SRE Verifier agent. "
+            "Output JSON with fields: resolved (boolean), summary (string), confidence (number 0.0 to 1.0)."
+        ),
+        user_prompt=prompt,
+        schema_name="verifier_result",
+        json_schema=VERIFIER_SCHEMA,
+        model_cls=VerifierResult,
+        api_key=api_key,
+    )
 
-    for model_name in models_to_try:
-        for attempt in range(2):
-            try:
-                kwargs = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": "You are an SRE Verifier agent. Output JSON with fields: resolved (boolean), summary (string), confidence (number 0.0 to 1.0)."},
-                        {"role": "user", "content": prompt}
-                    ],
-                    "max_tokens": 2500 if "qwen" in model_name else 1000
-                }
-                if "qwen" in model_name:
-                    kwargs["response_format"] = {"type": "json_object"}
-                else:
-                    kwargs["response_format"] = {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "verifier_result",
-                            "strict": True,
-                            "schema": VERIFIER_SCHEMA
-                        }
-                    }
-
-                completion = client.chat.completions.create(**kwargs)
-                content = completion.choices[0].message.content
-                if "<think>" in content and "</think>" in content:
-                    content = content.split("</think>")[-1].strip()
-                elif "</think>" in content:
-                    content = content.split("</think>")[-1].strip()
-                if "```json" in content:
-                    content = content.split("```json")[1].split("```")[0].strip()
-                elif "```" in content:
-                    content = content.split("```")[1].split("```")[0].strip()
-                parsed = json.loads(content)
-                parsed_res = VerifierResult(**parsed)
-                break
-
-            except Exception as e:
-                last_exception = e
-                if "429" in str(e) or "rate_limit" in str(e).lower() or "400" in str(e) or "json" in str(e).lower():
-                    break
-                time.sleep(0.5)
-        if parsed_res:
-            break
-
-    if not parsed_res:
-        raise RuntimeError(f"Verifier Agent failed across all fallback models: {last_exception}")
-
-    # Local deterministic sanity check independent of LLM
-    llm_resolved = parsed_res.resolved
-    after_status = str(after_metrics.get("status", "")).lower()
-
-    if llm_resolved and after_status != "healthy":
+    if llm_res.resolved != det_resolved:
         override_summary = (
-            f"{parsed_res.summary} [OVERRIDE] Local sanity check set resolved=False "
-            f"because after status is '{after_status}' (not 'healthy')"
+            f"{llm_res.summary} [OVERRIDE] Deterministic check set resolved={det_resolved} "
+            f"because after status is '{after_status}'"
         )
         return VerifierResult(
-            resolved=False,
+            resolved=det_resolved,
             summary=override_summary,
-            confidence=min(parsed_res.confidence, 0.5)
+            confidence=min(llm_res.confidence, 0.5) if not det_resolved else llm_res.confidence,
         )
 
-    return parsed_res
+    return llm_res

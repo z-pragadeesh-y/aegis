@@ -13,10 +13,11 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 from target_system.stub_metrics import get_current_metrics
+from agents.llm import get_last_model_used
 from agents.detective import analyze_incident, DetectiveDiagnosis
 from agents.remediator import propose_remediation, submit_to_policy_gateway, RemediatorAction
 from sandbox.executor import execute_action_in_sandbox
-from agents.verifier import verify_remediation, VerifierResult
+from agents.verifier import verify_remediation, is_verifier_llm_enabled, VerifierResult
 from agents.communicator import generate_postmortem
 from memory_engine.memory import recall as memory_recall, remember as memory_remember
 
@@ -209,18 +210,27 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
 
     # 4. Set status to verifying & invoke Verifier
     state.status = IncidentStatus.verifying
-    log_event(state, "Snapshotting post-execution metrics and invoking Verifier Agent (openai/gpt-oss-20b)")
+    verifier_llm_on = is_verifier_llm_enabled()
+    if verifier_llm_on:
+        log_event(state, "Snapshotting post-execution metrics and invoking Verifier Agent (AEGIS_VERIFIER_LLM=1)")
+    else:
+        log_event(state, "Snapshotting post-execution metrics and running deterministic Verifier check (0 LLM calls)")
     try:
         after_metrics = get_current_metrics(state.incident_id)
         log_event(state, f"Post-execution metrics snapshot: status='{after_metrics.get('status')}', cpu={after_metrics.get('cpu_percent')}%, err={after_metrics.get('error_rate')}")
-        
-        llm_call_counters["verifier_calls"] += 1
+
+        if verifier_llm_on:
+            llm_call_counters["verifier_calls"] += 1
         verifier_res: VerifierResult = verify_remediation(
             action_type=action_type,
             before_metrics=before_metrics,
             after_metrics=after_metrics
         )
-        log_event(state, f"Verifier result: resolved={verifier_res.resolved}, confidence={verifier_res.confidence}, summary='{verifier_res.summary}'")
+        verifier_model = get_last_model_used() or ("llm" if verifier_llm_on else "deterministic")
+        log_event(
+            state,
+            f"Verifier result (model={verifier_model}): resolved={verifier_res.resolved}, confidence={verifier_res.confidence}, summary='{verifier_res.summary}'"
+        )
     except Exception as e:
         log_event(state, f"Verifier Agent failed: {e}")
         state.status = IncidentStatus.failed
@@ -228,12 +238,13 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
 
     # 5. Set status to communicating & invoke Communicator
     state.status = IncidentStatus.communicating
-    log_event(state, "Invoking Communicator Agent (openai/gpt-oss-20b) to generate postmortem")
+    log_event(state, "Invoking Communicator Agent to generate postmortem")
     try:
         llm_call_counters["communicator_calls"] += 1
         postmortem_text = generate_postmortem(state.event_log)
+        comm_model = get_last_model_used() or "unknown"
         state.postmortem = postmortem_text
-        log_event(state, f"Communicator postmortem generated: {postmortem_text[:60]}...")
+        log_event(state, f"Communicator postmortem generated (model={comm_model}): {postmortem_text[:60]}...")
     except Exception as e:
         log_event(state, f"Communicator Agent failed: {e}")
         state.status = IncidentStatus.failed
@@ -319,12 +330,13 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
 
         # 3. Call Detective Agent
         state.status = IncidentStatus.detecting
-        log_event(state, "Invoking Detective Agent (openai/gpt-oss-20b)")
+        log_event(state, "Invoking Detective Agent")
         try:
             llm_call_counters["detective_calls"] += 1
             diagnosis: DetectiveDiagnosis = analyze_incident(state.metrics)
+            det_model = get_last_model_used() or "unknown"
             state.diagnosis = diagnosis.model_dump()
-            log_event(state, f"Detective diagnosis: root_cause='{diagnosis.root_cause}', confidence={diagnosis.confidence}")
+            log_event(state, f"Detective diagnosis (model={det_model}): root_cause='{diagnosis.root_cause}', confidence={diagnosis.confidence}")
         except Exception as e:
             log_event(state, f"Detective Agent failed: {e}")
             state.status = IncidentStatus.failed
@@ -332,15 +344,16 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
 
         # 4. Call Remediator Agent
         state.status = IncidentStatus.proposing_action
-        log_event(state, "Invoking Remediator Agent (openai/gpt-oss-120b)")
+        log_event(state, "Invoking Remediator Agent")
         try:
             llm_call_counters["remediator_calls"] += 1
             action: RemediatorAction = propose_remediation(
                 diagnosis_dict=state.diagnosis,
                 desired_action_type=desired_action_type
             )
+            rem_model = get_last_model_used() or "unknown"
             state.proposed_action = action.model_dump()
-            log_event(state, f"Remediator proposed action: type='{action.action_type}', target='{action.target}'")
+            log_event(state, f"Remediator proposed action (model={rem_model}): type='{action.action_type}', target='{action.target}'")
         except Exception as e:
             log_event(state, f"Remediator Agent failed: {e}")
             state.status = IncidentStatus.failed

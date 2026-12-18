@@ -217,7 +217,26 @@ def test_memory_recall_symptom_key_discrimination(isolated_env, monkeypatch):
         temp_qdrant_client.close()
 
 
-def test_verifier_override_forces_unresolved_unless_healthy():
+def test_verifier_deterministic_default_and_llm_override(monkeypatch):
+    monkeypatch.delenv("AEGIS_VERIFIER_LLM", raising=False)
+    before_m = {"status": "degraded", "cpu_percent": 95.0, "error_rate": 0.25}
+    after_still_degraded = {"status": "degraded", "cpu_percent": 45.0, "error_rate": 0.01}
+    after_unknown = {"status": "unknown", "cpu_percent": 15.0, "error_rate": 0.01}
+    after_healthy = {"status": "healthy", "cpu_percent": 15.0, "error_rate": 0.01}
+
+    with patch("agents.verifier.groq.Groq") as mock_groq_cls:
+        res_deg_det = verifier.verify_remediation("throttle_process", before_m, after_still_degraded, api_key="mock")
+        assert res_deg_det.resolved is False
+        assert "Deterministic" in res_deg_det.summary
+
+        res_unk_det = verifier.verify_remediation("restart_service", before_m, after_unknown, api_key="mock")
+        assert res_unk_det.resolved is False
+
+        res_ok_det = verifier.verify_remediation("restart_service", before_m, after_healthy, api_key="mock")
+        assert res_ok_det.resolved is True
+        mock_groq_cls.assert_not_called()
+
+    monkeypatch.setenv("AEGIS_VERIFIER_LLM", "1")
     mock_llm_payload = {
         "resolved": True,
         "summary": "LLM wrongly thinks issue is resolved",
@@ -225,26 +244,24 @@ def test_verifier_override_forces_unresolved_unless_healthy():
     }
     with patch("agents.verifier.groq.Groq") as mock_groq_cls:
         mock_client = mock_groq_cls.return_value
+        mock_client.models.list.return_value = type("Models", (), {"data": []})()
         mock_choice = type(
             "Choice",
             (),
             {"message": type("Message", (), {"content": json.dumps(mock_llm_payload)})()},
         )()
         mock_client.chat.completions.create.return_value = type(
-            "Completion", (), {"choices": [mock_choice]}
+            "Completion", (), {"choices": [mock_choice], "model": "openai/gpt-oss-20b"}
         )()
 
-        before_m = {"status": "degraded", "cpu_percent": 95.0, "error_rate": 0.25}
-        after_still_degraded = {"status": "degraded", "cpu_percent": 45.0, "error_rate": 0.01}
         res_deg = verifier.verify_remediation("throttle_process", before_m, after_still_degraded, api_key="mock")
         assert res_deg.resolved is False
         assert "[OVERRIDE]" in res_deg.summary
 
-        after_unknown = {"status": "unknown", "cpu_percent": 15.0, "error_rate": 0.01}
         res_unk = verifier.verify_remediation("restart_service", before_m, after_unknown, api_key="mock")
         assert res_unk.resolved is False
         assert "[OVERRIDE]" in res_unk.summary
 
-        after_healthy = {"status": "healthy", "cpu_percent": 15.0, "error_rate": 0.01}
         res_ok = verifier.verify_remediation("restart_service", before_m, after_healthy, api_key="mock")
         assert res_ok.resolved is True
+        assert mock_client.chat.completions.create.call_count == 3

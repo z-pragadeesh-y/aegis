@@ -1,14 +1,15 @@
-import os
-import json
 import ast
+import json
 import logging
-import time
+import os
+from typing import Any, Dict, List, Optional
+
 import httpx
 import yaml
-from typing import Dict, Any, List, Optional
-from pydantic import BaseModel, Field, field_validator
 from dotenv import load_dotenv
-import groq
+from pydantic import BaseModel, Field, field_validator
+
+from agents.llm import call_structured_llm
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
@@ -17,6 +18,17 @@ logger = logging.getLogger(__name__)
 
 GATEWAY_URL = "http://127.0.0.1:8001"
 
+ACTION_CATALOG = """Action Catalog (always prefer the least disruptive action that addresses the diagnosed symptom):
+- throttle_process (lowest disruption): Limits CPU or compute consumption of a runaway worker process or busy thread pool in place without dropping traffic or restarting the workload. Use when a process is saturating processor/thread capacity while service connectivity stays healthy.
+- trigger_circuit_breaker (low disruption): Trips an upstream circuit breaker to fail fast or shed overloaded calls so endpoints recover when downstream response times stay elevated while network connectivity and serving health remain intact.
+- reroute_traffic (low-moderate disruption): Shifts traffic onto healthy network paths or alternate backend endpoints. Use when network connectivity drops, packet retransmissions/losses spike across an interface, or a slow backend path causes sustained high response latency.
+- restart_service (moderate disruption): Gracefully restarts the application service process in place, clearing heap memory growth, leaked allocations, and stale or exhausted in-process driver/connection pools without reprovisioning the host.
+- restart_instance (higher disruption): Reboots the existing compute instance or pod in place when an instance stops responding to health pings, hangs while non-serving, or process-level recovery is insufficient.
+- rollback_deploy (high disruption): Reverts the deployed application version to the previous known-good release when a recent rollout introduced persistent resource/driver regressions.
+- replace_instance (highest disruption — last resort): Terminates the impaired instance and provisions a fresh replacement when an instance fails health checks or stays non-serving even after a restart.
+(Diagnostic-only actions read_logs/read_metrics inspect state without fixing workloads; delete_database, drop_table, shutdown_service, and wipe_volume are destructive and blocked by policy.)"""
+
+
 def extract_action_types_from_condition(condition_str: str) -> List[str]:
     """
     Parses condition string using AST mode='eval' to programmatically
@@ -24,7 +36,7 @@ def extract_action_types_from_condition(condition_str: str) -> List[str]:
     """
     actions = []
     try:
-        tree = ast.parse(condition_str, mode='eval')
+        tree = ast.parse(condition_str, mode="eval")
         for node in ast.walk(tree):
             if isinstance(node, ast.Compare):
                 for comp in node.comparators:
@@ -36,6 +48,7 @@ def extract_action_types_from_condition(condition_str: str) -> List[str]:
         pass
     return actions
 
+
 def load_valid_action_types(rules_file_path: Optional[str] = None) -> List[str]:
     """
     Parses policy_gateway/rules.yaml using yaml.safe_load() and AST condition analysis
@@ -46,14 +59,26 @@ def load_valid_action_types(rules_file_path: Optional[str] = None) -> List[str]:
         rules_file_path = os.path.join(ROOT_DIR, "policy_gateway", "rules.yaml")
 
     fallback_actions = [
-        "read_logs", "read_metrics", "restart_service", "throttle_process",
-        "trigger_circuit_breaker", "reroute_traffic", "restart_instance",
-        "replace_instance", "rollback_deploy", "delete_database", "drop_table",
-        "shutdown_service", "wipe_volume"
+        "read_logs",
+        "read_metrics",
+        "restart_service",
+        "throttle_process",
+        "trigger_circuit_breaker",
+        "reroute_traffic",
+        "restart_instance",
+        "replace_instance",
+        "rollback_deploy",
+        "delete_database",
+        "drop_table",
+        "shutdown_service",
+        "wipe_volume",
     ]
 
     if not os.path.exists(rules_file_path):
-        logger.warning("[WARNING] Rules YAML file missing at '%s'. Falling back to default action list.", rules_file_path)
+        logger.warning(
+            "[WARNING] Rules YAML file missing at '%s'. Falling back to default action list.",
+            rules_file_path,
+        )
         return fallback_actions
 
     try:
@@ -61,26 +86,36 @@ def load_valid_action_types(rules_file_path: Optional[str] = None) -> List[str]:
             data = yaml.safe_load(f)
 
         if not isinstance(data, dict) or "rules" not in data:
-            logger.warning("[WARNING] Invalid rules structure in '%s'. Falling back to default action list.", rules_file_path)
+            logger.warning(
+                "[WARNING] Invalid rules structure in '%s'. Falling back to default action list.",
+                rules_file_path,
+            )
             return fallback_actions
 
         action_set = set()
         for rule in data.get("rules", []):
             if isinstance(rule, dict) and "condition" in rule:
                 cond_str = rule["condition"]
-                extracted = extract_action_types_from_condition(cond_str)
-                for act in extracted:
+                for act in extract_action_types_from_condition(cond_str):
                     action_set.add(act)
 
         if not action_set:
-            logger.warning("[WARNING] No action types extracted from '%s'. Falling back to default action list.", rules_file_path)
+            logger.warning(
+                "[WARNING] No action types extracted from '%s'. Falling back to default action list.",
+                rules_file_path,
+            )
             return fallback_actions
 
         return sorted(list(action_set))
 
     except Exception as e:
-        logger.warning("[WARNING] Genuine parse/file error loading '%s': %s. Falling back to default action list.", rules_file_path, e)
+        logger.warning(
+            "[WARNING] Genuine parse/file error loading '%s': %s. Falling back to default action list.",
+            rules_file_path,
+            e,
+        )
         return fallback_actions
+
 
 class RemediatorAction(BaseModel):
     action_type: str
@@ -100,18 +135,16 @@ class RemediatorAction(BaseModel):
             raise ValueError("Field must be a non-empty string")
         return v.strip()
 
-def propose_remediation(diagnosis_dict: Dict[str, Any], desired_action_type: Optional[str] = None, api_key: Optional[str] = None) -> RemediatorAction:
-    """
-    Given Detective's diagnosis, calls Groq (openai/gpt-oss-120b) to propose a remediation action.
-    Uses Groq Structured Outputs with dynamic action_type enum from rules.yaml.
-    Includes 1 retry with exponential backoff.
-    """
-    if not api_key:
-        api_key = os.getenv("GROQ_API_KEY")
-    if not api_key:
-        raise ValueError("GROQ_API_KEY environment variable is missing")
 
-    client = groq.Groq(api_key=api_key)
+def propose_remediation(
+    diagnosis_dict: Dict[str, Any],
+    desired_action_type: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> RemediatorAction:
+    """
+    Given Detective's diagnosis, calls the shared Groq LLM chain to propose a remediation action
+    guided by the SRE Action Catalog and dynamic action_type enum from rules.yaml.
+    """
     valid_actions = load_valid_action_types()
 
     remediator_schema = {
@@ -120,85 +153,48 @@ def propose_remediation(diagnosis_dict: Dict[str, Any], desired_action_type: Opt
             "action_type": {
                 "type": "string",
                 "enum": valid_actions,
-                "description": "Action type to take"
+                "description": "Action type to take",
             },
             "target": {
                 "type": "string",
-                "description": "Target service or resource to remediate"
+                "description": "Target service or resource to remediate",
             },
             "reasoning": {
                 "type": "string",
-                "description": "Human-readable reasoning for proposing this action"
-            }
+                "description": "Human-readable reasoning for proposing this action",
+            },
         },
         "required": ["action_type", "target", "reasoning"],
-        "additionalProperties": False
+        "additionalProperties": False,
     }
 
     hint_str = ""
     if desired_action_type and desired_action_type in valid_actions:
-        hint_str = f"Prefer proposing action_type '{desired_action_type}' for this incident.\n"
+        hint_str = f"Operator hint: prefer action_type '{desired_action_type}' if safe.\n\n"
 
     prompt = (
-        f"You are Remediator Agent in Aegis AI Incident Response Swarm.\n"
+        "You are Remediator Agent in Aegis AI Incident Response Swarm.\n"
         f"Based on Detective Agent's diagnosis:\n{json.dumps(diagnosis_dict, indent=2)}\n\n"
         f"{hint_str}"
-        f"Select the single best remediation action from the allowed list: {valid_actions}.\n"
-        f"Provide action_type, target, and reasoning."
+        f"{ACTION_CATALOG}\n\n"
+        f"Allowed action_type values: {valid_actions}.\n"
+        "Select the single least-disruptive action that fixes the diagnosed symptom. "
+        "Provide action_type, target, and reasoning."
     )
 
-    models_to_try = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"]
-    last_exception = None
+    return call_structured_llm(
+        agent_name="Remediator Agent",
+        system_prompt=(
+            f"You are a specialist SRE Remediator agent. Output JSON with fields: "
+            f"action_type (one of {valid_actions}), target (string), reasoning (string)."
+        ),
+        user_prompt=prompt,
+        schema_name="remediator_action",
+        json_schema=remediator_schema,
+        model_cls=RemediatorAction,
+        api_key=api_key,
+    )
 
-    for model_name in models_to_try:
-        for attempt in range(2):
-            try:
-                sys_content = f"You are a specialist SRE Remediator agent. Output JSON with fields: action_type (one of {valid_actions}), target (string), reasoning (string)."
-                if "qwen" in model_name:
-                    sys_content = f"You are a specialist SRE Remediator agent. You MUST output a valid JSON object with keys: action_type (one of {valid_actions}), target (string), reasoning (string)."
-
-                kwargs = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": sys_content},
-                        {"role": "user", "content": prompt + "\nOutput a valid JSON object."}
-                    ],
-                    "max_tokens": 2500 if "qwen" in model_name else 1000
-                }
-                if "qwen" in model_name:
-                    kwargs["response_format"] = {"type": "json_object"}
-                else:
-                    kwargs["response_format"] = {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "remediator_action",
-                            "strict": True,
-                            "schema": remediator_schema
-                        }
-                    }
-
-                completion = client.chat.completions.create(**kwargs)
-                content = completion.choices[0].message.content
-                if "<think>" in content and "</think>" in content:
-                    content = content.split("</think>")[-1].strip()
-                elif "</think>" in content:
-                    content = content.split("</think>")[-1].strip()
-                if "```json" in content:
-                    content = content.split("```json")[1].split("```")[0].strip()
-                elif "```" in content:
-                    content = content.split("```")[1].split("```")[0].strip()
-                parsed = json.loads(content)
-                
-                action = RemediatorAction(**parsed)
-                return action
-
-            except Exception as e:
-                last_exception = e
-                if "429" in str(e) or "rate_limit" in str(e).lower() or "400" in str(e) or "json" in str(e).lower():
-                    break # Switch to next model immediately
-                time.sleep(0.5)
-
-    raise RuntimeError(f"Remediator Agent failed across all fallback models: {last_exception}")
 
 def submit_to_policy_gateway(action: RemediatorAction, gateway_url: str = GATEWAY_URL) -> Dict[str, Any]:
     """
@@ -208,8 +204,8 @@ def submit_to_policy_gateway(action: RemediatorAction, gateway_url: str = GATEWA
         "action_type": action.action_type,
         "payload": {
             "target": action.target,
-            "reasoning": action.reasoning
-        }
+            "reasoning": action.reasoning,
+        },
     }
     resp = httpx.post(f"{gateway_url}/evaluate", json=payload, timeout=10.0)
     resp.raise_for_status()
