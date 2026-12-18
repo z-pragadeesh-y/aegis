@@ -1,9 +1,11 @@
 import os
+import json
 import time
 import hmac
 import threading
 import httpx
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, Any, List, Optional
@@ -12,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
+import orchestrator.store as orch_store
 from target_system.stub_metrics import get_current_metrics
 from target import get_target
 from agents.llm import get_last_model_used
@@ -28,6 +31,11 @@ load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
 GATEWAY_URL = os.getenv("POLICY_GATEWAY_URL", "http://127.0.0.1:8001")
 
+ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+orch_store.init_orchestrator_db()
+
+
 class IncidentStatus(str, Enum):
     detecting = "detecting"
     proposing_action = "proposing_action"
@@ -38,6 +46,8 @@ class IncidentStatus(str, Enum):
     communicating = "communicating"
     done = "done"
     failed = "failed"
+    expired = "expired"
+    interrupted = "interrupted"
 
 class IncidentCreateRequest(BaseModel):
     incident_id: str
@@ -56,12 +66,12 @@ class IncidentState(BaseModel):
     needs_human_review: bool = False
     recalled_memory_point_id: Optional[str] = None
     postmortem: Optional[str] = None
+    interrupted_from: Optional[str] = None
     event_log: List[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 incidents_db: Dict[str, IncidentState] = {}
-approval_tokens: Dict[str, str] = {}
 incident_locks_guard = threading.Lock()
 incident_locks: Dict[str, threading.Lock] = {}
 
@@ -171,11 +181,18 @@ def notify_websocket_listeners(state: IncidentState, entry: str):
     except Exception:
         pass
 
+def _persist_state(state: IncidentState) -> None:
+    incidents_db[state.incident_id] = state
+    orch_store.save_incident_state(state.model_dump())
+
+
 def log_event(state: IncidentState, message: str):
     timestamp = datetime.now(timezone.utc).isoformat()
     entry = f"[{timestamp}] {message}"
     state.event_log.append(entry)
     state.updated_at = timestamp
+    incidents_db[state.incident_id] = state
+    orch_store.save_state_with_event(state.model_dump(), timestamp, entry)
     notify_websocket_listeners(state, entry)
 
 def execute_remediation_and_verify(state: IncidentState, start_time: Optional[float] = None):
@@ -204,13 +221,28 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
     state.status = IncidentStatus.executing_action
     log_event(state, f"Starting execution for action '{action_type}' on target '{target_service}' (backend={backend.backend_name})")
 
+    # 1b. Claim DB idempotency lock to make duplicate execution impossible across restarts & concurrent confirms
+    idem_key = orch_store.acquire_execution_record(
+        incident_id=state.incident_id,
+        action_type=action_type,
+        target=target_service,
+        params=action_params,
+    )
+    if idem_key is None:
+        log_event(state, f"Duplicate execution blocked by SQLite idempotency record for '{state.incident_id}'")
+        state.status = IncidentStatus.failed
+        _persist_state(state)
+        return
+
     # 2. Pre-execution metrics snapshot
     try:
         before_metrics = backend.observe(state.incident_id) if is_docker_target else get_current_metrics(state.incident_id)
         log_event(state, f"Pre-execution metrics snapshot: status='{before_metrics.get('status')}', cpu={before_metrics.get('cpu_percent')}%, err={before_metrics.get('error_rate')}")
     except Exception as e:
+        orch_store.update_execution_record(idem_key, "failed", {"error": str(e)})
         log_event(state, f"Failed to snapshot pre-execution metrics: {e}")
         state.status = IncidentStatus.failed
+        _persist_state(state)
         return
 
     # 3. Execute action via DockerTarget (host-side) or SimTarget sandbox
@@ -223,14 +255,19 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
                 incident_id=state.incident_id,
             )
         except Exception as e:
+            orch_store.update_execution_record(idem_key, "failed", {"error": str(e)})
             log_event(state, f"DockerTarget execution failed: {e}")
             state.status = IncidentStatus.failed
+            _persist_state(state)
             return
         if not exec_res.get("success"):
             err_msg = exec_res.get("error", "Unknown DockerTarget error")
+            orch_store.update_execution_record(idem_key, "failed", exec_res)
             log_event(state, f"DockerTarget execution failed: {err_msg}")
             state.status = IncidentStatus.failed
+            _persist_state(state)
             return
+        orch_store.update_execution_record(idem_key, "executed", exec_res)
         log_event(
             state,
             f"DockerTarget execution completed on '{target_service}' (container={exec_res.get('container_id')}, reversible={exec_res.get('reversible')})"
@@ -240,9 +277,12 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
         sandbox_mode = exec_res.get("mode", (os.getenv("AEGIS_SANDBOX_MODE") or "docker").strip().lower())
         if not exec_res.get("success"):
             err_msg = exec_res.get("error", "Unknown sandbox error")
+            orch_store.update_execution_record(idem_key, "failed", exec_res)
             log_event(state, f"Sandboxed execution failed (mode={sandbox_mode}): {err_msg}")
             state.status = IncidentStatus.failed
+            _persist_state(state)
             return
+        orch_store.update_execution_record(idem_key, "executed", exec_res)
         log_event(state, f"Sandboxed execution completed successfully (mode={sandbox_mode}, exit_code=0)")
 
     # 4. Set status to verifying & run verification
@@ -269,8 +309,8 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
                 f"Independent verifier result: outcome={outcome}, rolled_back={ver_res.get('rolled_back')}, summary='{verifier_res.summary}'"
             )
         except Exception as e:
-            log_event(state, f"Independent verification failed: {e}")
             state.status = IncidentStatus.failed
+            log_event(state, f"Independent verification failed: {e}")
             return
     else:
         verifier_llm_on = is_verifier_llm_enabled()
@@ -295,8 +335,8 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
                 f"Verifier result (model={verifier_model}): resolved={verifier_res.resolved}, confidence={verifier_res.confidence}, summary='{verifier_res.summary}'"
             )
         except Exception as e:
-            log_event(state, f"Verifier Agent failed: {e}")
             state.status = IncidentStatus.failed
+            log_event(state, f"Verifier Agent failed: {e}")
             return
 
     # 5. Set status to communicating & invoke Communicator
@@ -315,8 +355,8 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
         state.postmortem = postmortem_text
         log_event(state, f"Communicator postmortem generated (model={comm_model}): {postmortem_text[:60]}...")
     except Exception as e:
-        log_event(state, f"Communicator Agent failed: {e}")
         state.status = IncidentStatus.failed
+        log_event(state, f"Communicator Agent failed: {e}")
         return
 
     # 6. Set terminal state & store/demote memory strictly based on verified recovery & confidence
@@ -388,8 +428,8 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
             metrics = get_current_metrics(state.incident_id)
         state.metrics = metrics
     except Exception as e:
-        log_event(state, f"Failed to pull target metrics: {e}")
         state.status = IncidentStatus.failed
+        log_event(state, f"Failed to pull target metrics: {e}")
         return
 
     # 2. Check Memory Engine Fast Path
@@ -440,8 +480,8 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
                 f"root_cause='{diagnosis.root_cause}', confidence={diagnosis.confidence}"
             )
         except Exception as e:
-            log_event(state, f"Detective Agent failed: {e}")
             state.status = IncidentStatus.failed
+            log_event(state, f"Detective Agent failed: {e}")
             return
 
         # 4. Call Remediator Agent
@@ -458,8 +498,8 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
             state.proposed_action = action.model_dump()
             log_event(state, f"Remediator proposed action (model={rem_model}): type='{action.action_type}', target='{action.target}'")
         except Exception as e:
-            log_event(state, f"Remediator Agent failed: {e}")
             state.status = IncidentStatus.failed
+            log_event(state, f"Remediator Agent failed: {e}")
             return
 
     # 5. CRITICAL SAFETY INVARIANT — Submit proposed action to Policy Gateway (Fast-Path and Full-Path both evaluate!)
@@ -478,71 +518,123 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
             token = verdict_res.get("token")
             expires_at = verdict_res.get("expires_at")
             if token:
-                approval_tokens[state.incident_id] = token
+                orch_store.save_pending_approval(state.incident_id, token, expires_at, deciding_rule)
             state.status = IncidentStatus.awaiting_approval
             log_event(state, f"Action requires human approval (rule '{deciding_rule}'), expires: {expires_at}")
         else:
-            log_event(state, f"Action denied by Policy Gateway rule '{deciding_rule}'")
             state.status = IncidentStatus.failed
+            log_event(state, f"Action denied by Policy Gateway rule '{deciding_rule}'")
     except Exception as e:
-        log_event(state, f"Policy Gateway unreachable or error: {e}")
         state.status = IncidentStatus.failed
+        log_event(state, f"Policy Gateway unreachable or error: {e}")
 
-app = FastAPI(title="Aegis Orchestrator")
+
+def recover_state_on_startup() -> None:
+    """Reconcile SQLite-persisted incidents and approvals across orchestrator restarts."""
+    orch_store.init_orchestrator_db()
+    orch_store.sync_expired_approvals()
+
+    for inc_dict in orch_store.find_mid_execution_incidents():
+        st = IncidentState(**inc_dict)
+        old_status = st.status.value if isinstance(st.status, IncidentStatus) else str(st.status)
+        st.status = IncidentStatus.interrupted
+        st.interrupted_from = old_status
+        try:
+            backend = get_target()
+            reobs = backend.observe(st.incident_id) if backend.backend_name == "docker" else get_current_metrics(st.incident_id)
+            st.metrics = reobs
+            reobs_note = f"re-observed status='{reobs.get('status')}'"
+        except Exception as obs_err:
+            reobs_note = f"re-observation unavailable ({obs_err})"
+        log_event(
+            st,
+            f"Orchestrator restarted while incident was in '{old_status}'; marked interrupted and {reobs_note} (never auto-re-executed).",
+        )
+
+    incidents_db.clear()
+    for row_dict in orch_store.load_all_incidents():
+        st_loaded = IncidentState(**row_dict)
+        incidents_db[st_loaded.incident_id] = st_loaded
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    global main_event_loop
+    main_event_loop = asyncio.get_running_loop()
+    recover_state_on_startup()
+    yield
+
+
+app = FastAPI(title="Aegis Orchestrator", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
 @app.post("/incidents", response_model=IncidentState)
 async def create_incident(req: IncidentCreateRequest, _: str = Depends(require_aegis_key)):
-    if req.incident_id in incidents_db:
+    if orch_store.load_incident_state(req.incident_id) is not None or req.incident_id in incidents_db:
         raise HTTPException(status_code=400, detail="Incident ID already exists")
 
     state = IncidentState(
         incident_id=req.incident_id,
         description=req.description,
-        status=IncidentStatus.detecting
+        status=IncidentStatus.detecting,
     )
-    incidents_db[req.incident_id] = state
+    _persist_state(state)
     log_event(state, f"Incident '{req.incident_id}' created: {req.description}")
 
     thread = threading.Thread(target=process_incident_flow, args=(state, req.desired_action_type))
     thread.start()
     return state
 
+
 @app.get("/incidents/{incident_id}", response_model=IncidentState)
-def get_incident(incident_id: str):
-    if incident_id not in incidents_db:
+def get_incident(incident_id: str, _: str = Depends(require_aegis_key)):
+    orch_store.sync_expired_approvals(incident_id)
+    row = orch_store.load_incident_state(incident_id)
+    if row is None:
         raise HTTPException(status_code=404, detail="Incident not found")
-    return incidents_db[incident_id]
+    st = IncidentState(**row)
+    incidents_db[incident_id] = st
+    return st
+
 
 @app.get("/incidents", response_model=List[IncidentState])
-def list_incidents():
-    return list(incidents_db.values())
+def list_incidents(_: str = Depends(require_aegis_key)):
+    orch_store.sync_expired_approvals()
+    rows = orch_store.load_all_incidents()
+    out: List[IncidentState] = []
+    for row in rows:
+        st = IncidentState(**row)
+        incidents_db[st.incident_id] = st
+        out.append(st)
+    return out
+
 
 @app.post("/incidents/{incident_id}/confirm", response_model=IncidentState)
 def confirm_incident_approval(incident_id: str, aegis_key: str = Depends(require_aegis_key)):
     with _get_incident_lock(incident_id):
-        if incident_id not in incidents_db:
-            raise HTTPException(status_code=404, detail="Incident not found")
+        outcome, token, msg = orch_store.claim_pending_approval_and_transition(incident_id)
+        if outcome == "not_found":
+            raise HTTPException(status_code=404, detail=msg or "Incident not found")
 
-        state = incidents_db[incident_id]
-        if state.status != IncidentStatus.awaiting_approval:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Incident is in '{state.status}' state, not 'awaiting_approval'",
-            )
+        row = orch_store.load_incident_state(incident_id)
+        assert row is not None
+        state = IncidentState(**row)
+        incidents_db[incident_id] = state
 
-        token = approval_tokens.pop(incident_id, None)
-        if not token:
-            raise HTTPException(status_code=409, detail="No approval token found on incident")
+        if outcome == "expired":
+            log_event(state, "Approval token expired before confirmation; incident marked expired.")
+            raise HTTPException(status_code=409, detail=msg or "Approval token has expired")
+        if outcome != "claimed" or not token:
+            raise HTTPException(status_code=409, detail=msg or f"Incident is in '{state.status}' state")
 
-        state.status = IncidentStatus.executing_action
         log_event(state, "Sending approval confirmation to Policy Gateway")
         try:
             resp = httpx.post(
@@ -559,25 +651,76 @@ def confirm_incident_approval(incident_id: str, aegis_key: str = Depends(require
                 thread = threading.Thread(target=execute_remediation_and_verify, args=(state,))
                 thread.start()
             elif result == "expired":
+                state.status = IncidentStatus.expired
                 log_event(state, "Approval token has expired")
-                state.status = IncidentStatus.failed
             else:
-                log_event(state, f"Approval confirmation returned '{result}'")
                 state.status = IncidentStatus.failed
+                log_event(state, f"Approval confirmation returned '{result}'")
         except Exception as e:
-            log_event(state, f"Policy Gateway unreachable or error: {e}")
             state.status = IncidentStatus.failed
+            log_event(state, f"Policy Gateway unreachable or error: {e}")
         return state
+
 
 @app.get("/llm-call-counters")
 def get_llm_call_counters():
     return llm_call_counters
 
+
+async def _authenticate_websocket(websocket: WebSocket) -> bool:
+    for param_name in ("key", "aegis_key", "x_aegis_key", "token"):
+        if param_name in websocket.query_params:
+            await websocket.close(code=1008)
+            return False
+
+    origin = websocket.headers.get("origin")
+    if origin is not None and origin not in ALLOWED_ORIGINS:
+        await websocket.close(code=1008)
+        return False
+
+    await websocket.accept()
+    expected = os.getenv("AEGIS_APPROVAL_KEY")
+    if not expected:
+        await websocket.close(code=1008)
+        return False
+
+    try:
+        first_msg = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+    except Exception:
+        await websocket.close(code=1008)
+        return False
+
+    provided_key: Optional[str] = None
+    try:
+        parsed = json.loads(first_msg)
+        if isinstance(parsed, dict):
+            raw_val = parsed.get("x_aegis_key") or parsed.get("aegis_key") or parsed.get("key")
+            if isinstance(raw_val, str):
+                provided_key = raw_val
+        elif isinstance(parsed, str):
+            provided_key = parsed
+    except Exception:
+        provided_key = first_msg
+
+    if not provided_key or not hmac.compare_digest(provided_key.encode("utf-8"), expected.encode("utf-8")):
+        await websocket.close(code=1008)
+        return False
+    return True
+
+
 @app.websocket("/ws/incidents/{incident_id}")
 async def websocket_incident_endpoint(websocket: WebSocket, incident_id: str):
-    await manager.connect_incident(incident_id, websocket)
-    if incident_id in incidents_db:
-        st = incidents_db[incident_id]
+    if not await _authenticate_websocket(websocket):
+        return
+    if incident_id not in manager.incident_listeners:
+        manager.incident_listeners[incident_id] = []
+    manager.incident_listeners[incident_id].append(websocket)
+
+    orch_store.sync_expired_approvals(incident_id)
+    row = orch_store.load_incident_state(incident_id)
+    if row is not None:
+        st = IncidentState(**row)
+        incidents_db[incident_id] = st
         await websocket.send_json({
             "event_type": "init",
             "incident_id": incident_id,
@@ -592,19 +735,19 @@ async def websocket_incident_endpoint(websocket: WebSocket, incident_id: str):
     except Exception:
         manager.disconnect_incident(incident_id, websocket)
 
-@app.on_event("startup")
-async def startup_event():
-    global main_event_loop
-    main_event_loop = asyncio.get_running_loop()
 
 @app.websocket("/ws/incidents")
 async def websocket_broadcast_endpoint(websocket: WebSocket):
     global main_event_loop
     main_event_loop = asyncio.get_running_loop()
-    await manager.connect_broadcast(websocket)
+    if not await _authenticate_websocket(websocket):
+        return
+    manager.broadcast_listeners.append(websocket)
+    orch_store.sync_expired_approvals()
+    rows = orch_store.load_all_incidents()
     await websocket.send_json({
         "event_type": "init",
-        "incidents": [s.model_dump() for s in incidents_db.values()]
+        "incidents": rows,
     })
     try:
         while True:

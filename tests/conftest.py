@@ -22,6 +22,7 @@ def pytest_configure(config):
     _BOOT_TMPDIR = tempfile.mkdtemp(prefix="aegis_pytest_boot_")
     for k in (
         "SQLITE_DB_PATH",
+        "ORCHESTRATOR_DB_PATH",
         "AEGIS_APPROVAL_KEY",
         "AEGIS_SANDBOX_MODE",
         "QDRANT_URL",
@@ -31,6 +32,7 @@ def pytest_configure(config):
     ):
         _ORIG_ENV[k] = os.environ.get(k)
     os.environ["SQLITE_DB_PATH"] = os.path.join(_BOOT_TMPDIR, "boot_audit.db")
+    os.environ["ORCHESTRATOR_DB_PATH"] = os.path.join(_BOOT_TMPDIR, "boot_orchestrator.db")
     os.environ.pop("AEGIS_APPROVAL_KEY", None)
     os.environ.pop("AEGIS_MODELS", None)
     os.environ.pop("AEGIS_VERIFIER_LLM", None)
@@ -63,6 +65,7 @@ def isolated_env(tmp_path, monkeypatch):
     """Per-test isolation of audit SQLite DB, runtime state.json, approval tokens, and incidents_db."""
     import policy_gateway.main as gw_main
     import orchestrator.main as orch_main
+    import orchestrator.store as orch_store
     import target_system.stub_metrics as stub_metrics
     import sandbox.executor as executor
     import sandbox.execute_action as execute_action
@@ -73,14 +76,18 @@ def isolated_env(tmp_path, monkeypatch):
     runtime_dir = tmp_path / "runtime"
     runtime_dir.mkdir(parents=True, exist_ok=True)
     temp_db = str(tmp_path / "test_audit.db")
+    temp_orch_db = str(tmp_path / "test_orchestrator.db")
     temp_state = str(runtime_dir / "state.json")
     temp_lock = temp_state + ".lock"
 
     monkeypatch.setenv("SQLITE_DB_PATH", temp_db)
+    monkeypatch.setenv("ORCHESTRATOR_DB_PATH", temp_orch_db)
     monkeypatch.setattr(gw_main, "DB_PATH", temp_db)
     gw_main.init_db()
-    gw_main.pending_tokens.clear()
     monkeypatch.setattr(gw_main, "RULES", gw_main.load_rules())
+
+    monkeypatch.setattr(orch_store, "DB_PATH", temp_orch_db)
+    orch_store.init_orchestrator_db(temp_orch_db)
 
     monkeypatch.setattr(stub_metrics, "STATE_FILE_PATH", temp_state)
     monkeypatch.setattr(stub_metrics, "LOCK_FILE_PATH", temp_lock)
@@ -89,12 +96,12 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setattr(execute_action, "LOCK_FILE", temp_lock)
 
     orch_main.incidents_db.clear()
-    orch_main.approval_tokens.clear()
 
     return {
         "tmp_path": tmp_path,
         "runtime_dir": runtime_dir,
         "db_path": temp_db,
+        "orch_db_path": temp_orch_db,
         "state_path": temp_state,
         "lock_path": temp_lock,
     }

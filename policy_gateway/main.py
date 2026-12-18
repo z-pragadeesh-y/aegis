@@ -1,16 +1,21 @@
-import os
-import json
+"""Aegis Policy Gateway: AST rule evaluator, SHA-256 hashed approval tokens, and hash-chained SQLite audit log."""
+
+import hashlib
 import hmac
-import threading
+import json
+import os
 import sqlite3
+import threading
 import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
 import yaml
-from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List, Optional
-from fastapi import FastAPI, Header, HTTPException, Depends
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from dotenv import load_dotenv
 
 from policy_gateway.expression_evaluator import evaluate_condition, validate_condition
 
@@ -29,9 +34,10 @@ os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 APPROVAL_TOKEN_TTL_SECONDS = 120
 RULES_FILE_PATH = os.path.join(os.path.dirname(__file__), "rules.yaml")
 ALLOWED_VERDICTS = {"auto-approve", "needs-approval", "deny"}
+GENESIS_HASH = "GENESIS"
 
-pending_tokens: Dict[str, Dict[str, Any]] = {}
-tokens_lock = threading.Lock()
+_DB_LOCK = threading.RLock()
+
 
 def require_aegis_key(
     x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
@@ -43,27 +49,116 @@ def require_aegis_key(
         raise HTTPException(status_code=401, detail="Unauthorized")
     return x_aegis_key
 
-def get_db_connection():
-    conn = sqlite3.connect(DB_PATH)
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def compute_audit_row_hash(
+    prev_hash: str,
+    timestamp: str,
+    action_type: str,
+    action_payload: str,
+    verdict: str,
+    deciding_rule: str,
+) -> str:
+    canonical = json.dumps(
+        {
+            "prev_hash": prev_hash,
+            "timestamp": timestamp,
+            "action_type": action_type,
+            "action_payload": action_payload,
+            "verdict": verdict,
+            "deciding_rule": deciding_rule,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def get_db_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
+    path = db_path or DB_PATH
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conn = sqlite3.connect(path, timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
-def init_db():
-    with get_db_connection() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS audit_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                action_type TEXT NOT NULL,
-                action_payload TEXT NOT NULL,
-                verdict TEXT NOT NULL,
-                deciding_rule TEXT NOT NULL,
-                token TEXT
-            );
-        """)
-        conn.commit()
+
+def _migrate_and_backfill_audit_chain(conn: sqlite3.Connection) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()}
+    if "deciding_rule" not in cols:
+        conn.execute("ALTER TABLE audit_log ADD COLUMN deciding_rule TEXT NOT NULL DEFAULT ''")
+    if "prev_hash" not in cols:
+        conn.execute("ALTER TABLE audit_log ADD COLUMN prev_hash TEXT")
+    if "row_hash" not in cols:
+        conn.execute("ALTER TABLE audit_log ADD COLUMN row_hash TEXT")
+
+    rows = conn.execute(
+        """
+        SELECT id, timestamp, action_type, action_payload, verdict, deciding_rule, prev_hash, row_hash
+        FROM audit_log
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    prev = GENESIS_HASH
+    for r in rows:
+        if r["prev_hash"] and r["row_hash"]:
+            prev = r["row_hash"]
+            continue
+        computed = compute_audit_row_hash(
+            prev,
+            r["timestamp"],
+            r["action_type"],
+            r["action_payload"],
+            r["verdict"],
+            r["deciding_rule"],
+        )
+        conn.execute(
+            "UPDATE audit_log SET prev_hash = ?, row_hash = ? WHERE id = ?",
+            (prev, computed, r["id"]),
+        )
+        prev = computed
+
+
+def init_db(db_path: Optional[str] = None) -> None:
+    with _DB_LOCK:
+        with get_db_connection(db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    action_payload TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    deciding_rule TEXT NOT NULL,
+                    token TEXT,
+                    prev_hash TEXT,
+                    row_hash TEXT
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gateway_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    action_type TEXT NOT NULL,
+                    action_payload TEXT NOT NULL,
+                    deciding_rule TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    used_at TEXT
+                );
+                """
+            )
+            _migrate_and_backfill_audit_chain(conn)
+            conn.commit()
+
 
 init_db()
+
 
 def load_rules(rules_file: Optional[str] = None) -> List[Dict[str, str]]:
     target = rules_file or RULES_FILE_PATH
@@ -96,12 +191,16 @@ def load_rules(rules_file: Optional[str] = None) -> List[Dict[str, str]]:
         validate_condition(cond)
 
         if not isinstance(verdict, str) or verdict not in ALLOWED_VERDICTS:
-            raise ValueError(f"Rule '{rule_id}' has invalid verdict '{verdict}' (expected one of {sorted(ALLOWED_VERDICTS)})")
+            raise ValueError(
+                f"Rule '{rule_id}' has invalid verdict '{verdict}' (expected one of {sorted(ALLOWED_VERDICTS)})"
+            )
 
         validated_rules.append({"id": rule_id, "condition": cond, "verdict": verdict})
     return validated_rules
 
+
 RULES = load_rules()
+
 
 def insert_audit_log(
     action_type: str,
@@ -109,27 +208,98 @@ def insert_audit_log(
     verdict: str,
     deciding_rule: str,
     token: Optional[str] = None,
-    timestamp: Optional[str] = None
-):
+    timestamp: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
     if timestamp is None:
         timestamp = datetime.now(timezone.utc).isoformat()
     payload_json = json.dumps(payload)
-    with get_db_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO audit_log (timestamp, action_type, action_payload, verdict, deciding_rule, token)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (timestamp, action_type, payload_json, verdict, deciding_rule, token)
+    # Never persist raw plaintext tokens in audit_log
+    stored_token_ref = hash_token(token) if token and len(token) != 64 else token
+    with _DB_LOCK:
+        with get_db_connection(db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            last = conn.execute("SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+            prev_hash = last["row_hash"] if (last is not None and last["row_hash"]) else GENESIS_HASH
+            row_hash = compute_audit_row_hash(
+                prev_hash,
+                timestamp,
+                action_type,
+                payload_json,
+                verdict,
+                deciding_rule,
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO audit_log (
+                    timestamp, action_type, action_payload, verdict, deciding_rule, token, prev_hash, row_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (timestamp, action_type, payload_json, verdict, deciding_rule, stored_token_ref, prev_hash, row_hash),
+            )
+            row_id = cur.lastrowid
+            conn.commit()
+            return {"id": row_id, "prev_hash": prev_hash, "row_hash": row_hash}
+
+
+def verify_audit_chain(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Walk the audit_log hash chain and report the first broken row, if any."""
+    with _DB_LOCK:
+        with get_db_connection(db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, timestamp, action_type, action_payload, verdict, deciding_rule, prev_hash, row_hash
+                FROM audit_log
+                ORDER BY id ASC
+                """
+            ).fetchall()
+    expected_prev = GENESIS_HASH
+    for idx, r in enumerate(rows):
+        row_id = r["id"]
+        if r["prev_hash"] != expected_prev:
+            return {
+                "valid": False,
+                "first_broken_id": row_id,
+                "checked_rows": idx + 1,
+                "head_hash": expected_prev,
+                "reason": f"prev_hash mismatch on row {row_id}",
+            }
+        expected_hash = compute_audit_row_hash(
+            expected_prev,
+            r["timestamp"],
+            r["action_type"],
+            r["action_payload"],
+            r["verdict"],
+            r["deciding_rule"],
         )
-        conn.commit()
+        if r["row_hash"] != expected_hash:
+            return {
+                "valid": False,
+                "first_broken_id": row_id,
+                "checked_rows": idx + 1,
+                "head_hash": expected_prev,
+                "reason": f"row_hash mismatch on row {row_id}",
+            }
+        expected_prev = r["row_hash"]
 
-app = FastAPI(title="Aegis Policy Gateway")
+    return {
+        "valid": True,
+        "first_broken_id": None,
+        "checked_rows": len(rows),
+        "head_hash": expected_prev,
+        "reason": None,
+    }
 
-@app.on_event("startup")
-def validate_rules_on_startup():
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
     global RULES
+    init_db()
     RULES = load_rules()
+    yield
+
+
+app = FastAPI(title="Aegis Policy Gateway", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -139,9 +309,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 class EvaluateRequest(BaseModel):
     action_type: str
     payload: Dict[str, Any] = Field(default_factory=dict)
+
 
 class EvaluateResponse(BaseModel):
     verdict: str
@@ -149,19 +321,21 @@ class EvaluateResponse(BaseModel):
     token: Optional[str] = None
     expires_at: Optional[str] = None
 
+
 class ConfirmResponse(BaseModel):
     result: str
+
 
 @app.post("/evaluate", response_model=EvaluateResponse)
 def evaluate_action(req: EvaluateRequest):
     context = {
         "action": {
             "type": req.action_type,
-            "payload": req.payload
+            "payload": req.payload,
         },
-        "payload": req.payload
+        "payload": req.payload,
     }
-    
+
     matched_rule = None
     eval_error_rule = None
     for rule in RULES:
@@ -183,101 +357,132 @@ def evaluate_action(req: EvaluateRequest):
     else:
         verdict = "deny"
         deciding_rule = "default-deny-fail-closed"
-        
+
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
-    
+
     if verdict == "needs-approval":
         token = str(uuid.uuid4())
+        tok_hash = hash_token(token)
         expires_at = now + timedelta(seconds=APPROVAL_TOKEN_TTL_SECONDS)
         expires_at_iso = expires_at.isoformat()
-        
-        with tokens_lock:
-            pending_tokens[token] = {
-                "action_type": req.action_type,
-                "payload": req.payload,
-                "deciding_rule": deciding_rule,
-                "expires_at": expires_at
-            }
-        
+
+        with _DB_LOCK:
+            with get_db_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO gateway_tokens (
+                        token_hash, action_type, action_payload, deciding_rule, expires_at, used, created_at, used_at
+                    ) VALUES (?, ?, ?, ?, ?, 0, ?, NULL)
+                    """,
+                    (tok_hash, req.action_type, json.dumps(req.payload), deciding_rule, expires_at_iso, now_iso),
+                )
+                conn.commit()
+
         insert_audit_log(
             action_type=req.action_type,
             payload=req.payload,
             verdict="needs-approval",
             deciding_rule=deciding_rule,
-            token=token,
-            timestamp=now_iso
+            token=tok_hash,
+            timestamp=now_iso,
         )
-        
+
         return EvaluateResponse(
             verdict=verdict,
             deciding_rule=deciding_rule,
             token=token,
-            expires_at=expires_at_iso
+            expires_at=expires_at_iso,
         )
-    else:
-        insert_audit_log(
-            action_type=req.action_type,
-            payload=req.payload,
-            verdict=verdict,
-            deciding_rule=deciding_rule,
-            token=None,
-            timestamp=now_iso
-        )
-        
-        return EvaluateResponse(
-            verdict=verdict,
-            deciding_rule=deciding_rule,
-            token=None,
-            expires_at=None
-        )
+
+    insert_audit_log(
+        action_type=req.action_type,
+        payload=req.payload,
+        verdict=verdict,
+        deciding_rule=deciding_rule,
+        token=None,
+        timestamp=now_iso,
+    )
+
+    return EvaluateResponse(
+        verdict=verdict,
+        deciding_rule=deciding_rule,
+        token=None,
+        expires_at=None,
+    )
+
 
 @app.post("/confirm/{token}", response_model=ConfirmResponse)
 def confirm_action(token: str, _: str = Depends(require_aegis_key)):
-    with tokens_lock:
-        info = pending_tokens.pop(token, None)
-    if info is None:
-        return ConfirmResponse(result="not_found")
+    tok_hash = hash_token(token)
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
-    
-    if now > info["expires_at"]:
-        result = "expired"
-    else:
-        result = "approved"
-        
-    insert_audit_log(
-        action_type=info["action_type"],
-        payload=info["payload"],
-        verdict=result,
-        deciding_rule=info["deciding_rule"],
-        token=token,
-        timestamp=now_iso
-    )
-    
-    return ConfirmResponse(result=result)
+
+    with _DB_LOCK:
+        with get_db_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM gateway_tokens WHERE token_hash = ?",
+                (tok_hash,),
+            ).fetchone()
+            if row is None or int(row["used"]) != 0:
+                conn.rollback()
+                return ConfirmResponse(result="not_found")
+
+            exp_dt = datetime.fromisoformat(row["expires_at"])
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+
+            cur = conn.execute(
+                "UPDATE gateway_tokens SET used = 1, used_at = ? WHERE token_hash = ? AND used = 0",
+                (now_iso, tok_hash),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return ConfirmResponse(result="not_found")
+            conn.commit()
+
+        result = "expired" if now > exp_dt else "approved"
+        payload_dict = json.loads(row["action_payload"])
+        insert_audit_log(
+            action_type=row["action_type"],
+            payload=payload_dict,
+            verdict=result,
+            deciding_rule=row["deciding_rule"],
+            token=tok_hash,
+            timestamp=now_iso,
+        )
+        return ConfirmResponse(result=result)
+
 
 @app.get("/audit-log")
-def get_audit_log(limit: int = 50):
-    with get_db_connection() as conn:
-        cursor = conn.execute(
-            """
-            SELECT id, timestamp, action_type, action_payload, verdict, deciding_rule
-            FROM audit_log
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (limit,)
-        )
-        rows = cursor.fetchall()
-        result = []
-        for r in rows:
-            result.append({
-                "id": r["id"],
-                "timestamp": r["timestamp"],
-                "action_type": r["action_type"],
-                "action_payload": r["action_payload"],
-                "verdict": r["verdict"],
-                "deciding_rule": r["deciding_rule"]
-            })
-        return result
+def get_audit_log(limit: int = 50, _: str = Depends(require_aegis_key)):
+    with _DB_LOCK:
+        with get_db_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, timestamp, action_type, action_payload, verdict, deciding_rule, prev_hash, row_hash
+                FROM audit_log
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "timestamp": r["timestamp"],
+                    "action_type": r["action_type"],
+                    "action_payload": r["action_payload"],
+                    "verdict": r["verdict"],
+                    "deciding_rule": r["deciding_rule"],
+                    "prev_hash": r["prev_hash"],
+                    "row_hash": r["row_hash"],
+                }
+                for r in rows
+            ]
+
+
+@app.get("/audit-log/verify")
+def verify_audit_log_endpoint(_: str = Depends(require_aegis_key)):
+    return verify_audit_chain()

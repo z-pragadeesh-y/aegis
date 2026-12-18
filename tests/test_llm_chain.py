@@ -291,7 +291,7 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
                 deadline = time.time() + 30.0
                 st_pre = {}
                 while time.time() < deadline:
-                    st_pre = orch_client.get(f"/incidents/{inc_cold}").json()
+                    st_pre = orch_client.get(f"/incidents/{inc_cold}", headers=hdrs).json()
                     if st_pre.get("status") in ("awaiting_approval", "failed", "done"):
                         break
                     time.sleep(0.02)
@@ -301,7 +301,7 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
                 cold_final = None
                 deadline = time.time() + 10.0
                 while time.time() < deadline:
-                    st = orch_client.get(f"/incidents/{inc_cold}").json()
+                    st = orch_client.get(f"/incidents/{inc_cold}", headers=hdrs).json()
                     if st.get("status") == "done":
                         cold_final = st
                         break
@@ -325,7 +325,7 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
 
                 deadline = time.time() + 10.0
                 while time.time() < deadline:
-                    if orch_client.get(f"/incidents/{inc_mem}").json().get("status") == "awaiting_approval":
+                    if orch_client.get(f"/incidents/{inc_mem}", headers=hdrs).json().get("status") == "awaiting_approval":
                         break
                     time.sleep(0.02)
                 assert orch_client.post(f"/incidents/{inc_mem}/confirm", headers=hdrs).status_code == 200
@@ -333,7 +333,7 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
                 mem_final = None
                 deadline = time.time() + 10.0
                 while time.time() < deadline:
-                    st = orch_client.get(f"/incidents/{inc_mem}").json()
+                    st = orch_client.get(f"/incidents/{inc_mem}", headers=hdrs).json()
                     if st.get("status") == "done":
                         mem_final = st
                         break

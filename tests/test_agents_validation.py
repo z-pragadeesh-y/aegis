@@ -199,7 +199,7 @@ def test_low_confidence_flags_needs_human_review_and_blocks_memory_write(isolate
                 deadline = time.time() + 60.0
                 st = {}
                 while time.time() < deadline:
-                    st = orch_client.get(f"/incidents/{inc_id}").json()
+                    st = orch_client.get(f"/incidents/{inc_id}", headers=hdrs).json()
                     if st.get("status") in ("awaiting_approval", "failed"):
                         break
                     time.sleep(0.05)
@@ -210,7 +210,7 @@ def test_low_confidence_flags_needs_human_review_and_blocks_memory_write(isolate
                 assert orch_client.post(f"/incidents/{inc_id}/confirm", headers=hdrs).status_code == 200
                 deadline = time.time() + 15.0
                 while time.time() < deadline:
-                    st = orch_client.get(f"/incidents/{inc_id}").json()
+                    st = orch_client.get(f"/incidents/{inc_id}", headers=hdrs).json()
                     if st.get("status") in ("done", "failed"):
                         break
                     time.sleep(0.05)
@@ -293,7 +293,7 @@ def test_validated_memory_only_after_recovery_and_demotes_on_failed_reuse(isolat
                     deadline = time.time() + 45.0
                     st_loop = {}
                     while time.time() < deadline:
-                        st_loop = orch_client.get(f"/incidents/{inc_id}").json()
+                        st_loop = orch_client.get(f"/incidents/{inc_id}", headers=hdrs).json()
                         if st_loop.get("status") in ("awaiting_approval", "failed", "done"):
                             break
                         time.sleep(0.05)
@@ -303,7 +303,7 @@ def test_validated_memory_only_after_recovery_and_demotes_on_failed_reuse(isolat
                         dl = time.time() + 20.0
                         cur = {}
                         while time.time() < dl:
-                            cur = orch_client.get(f"/incidents/{iid}").json()
+                            cur = orch_client.get(f"/incidents/{iid}", headers=hdrs).json()
                             if cur.get("status") in ("done", "failed"):
                                 return cur
                             time.sleep(0.05)
@@ -327,7 +327,7 @@ def test_validated_memory_only_after_recovery_and_demotes_on_failed_reuse(isolat
 
                     elif inc_id == "inc-m-reuse-fail":
                         # Hit fast path, still required gateway + approval, then failed verification -> demoted!
-                        st_pre = orch_client.get(f"/incidents/{inc_id}").json()
+                        st_pre = orch_client.get(f"/incidents/{inc_id}", headers=hdrs).json()
                         assert any("[FAST PATH TRIGGERED]" in e for e in st_pre["event_log"])
                         assert orch_client.post(f"/incidents/{inc_id}/confirm", headers=hdrs).status_code == 200
                         _wait_terminal(inc_id)
@@ -336,7 +336,7 @@ def test_validated_memory_only_after_recovery_and_demotes_on_failed_reuse(isolat
 
                     elif inc_id == "inc-m-after-demote":
                         # Demoted memory MUST NOT fast-path again -> goes to full reasoning!
-                        st_dem = orch_client.get(f"/incidents/{inc_id}").json()
+                        st_dem = orch_client.get(f"/incidents/{inc_id}", headers=hdrs).json()
                         assert any("[FULL REASONING PATH]" in e for e in st_dem["event_log"])
                         assert not any("[FAST PATH TRIGGERED]" in e for e in st_dem["event_log"])
     finally:

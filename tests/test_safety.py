@@ -15,6 +15,7 @@ from agents.detective import DetectiveDiagnosis
 from agents.remediator import RemediatorAction
 from agents.verifier import VerifierResult
 import orchestrator.main as orch_main
+import orchestrator.store as orch_store
 import policy_gateway.main as gw_main
 import sandbox.executor as executor
 import target_system.faults as faults
@@ -57,6 +58,7 @@ def test_create_incident_requires_aegis_key(safety_clients, monkeypatch):
         assert resp.status_code == 401
 
     assert "inc-unauth-1" not in orch_main.incidents_db
+    assert orch_store.load_incident_state("inc-unauth-1") is None
 
 
 def test_concurrent_confirm_atomic_and_gateway_tokens_threadsafe(safety_clients):
@@ -115,11 +117,11 @@ def test_concurrent_confirm_atomic_and_gateway_tokens_threadsafe(safety_clients)
 
         deadline = time.time() + 10.0
         while time.time() < deadline:
-            st = orch_client.get(f"/incidents/{inc_race}").json()
+            st = orch_client.get(f"/incidents/{inc_race}", headers=valid_hdrs).json()
             if st.get("status") == "awaiting_approval":
                 break
             time.sleep(0.02)
-        assert orch_client.get(f"/incidents/{inc_race}").json().get("status") == "awaiting_approval"
+        assert orch_client.get(f"/incidents/{inc_race}", headers=valid_hdrs).json().get("status") == "awaiting_approval"
 
         barrier = threading.Barrier(5)
         race_results = []
@@ -146,7 +148,7 @@ def test_concurrent_confirm_atomic_and_gateway_tokens_threadsafe(safety_clients)
         deadline_done = time.time() + 10.0
         final_state = None
         while time.time() < deadline_done:
-            cur = orch_client.get(f"/incidents/{inc_race}").json()
+            cur = orch_client.get(f"/incidents/{inc_race}", headers=valid_hdrs).json()
             if cur.get("status") == "done":
                 final_state = cur
                 break
@@ -155,7 +157,7 @@ def test_concurrent_confirm_atomic_and_gateway_tokens_threadsafe(safety_clients)
 
         seq_resp = orch_client.post(f"/incidents/{inc_race}/confirm", headers=valid_hdrs)
         assert seq_resp.status_code == 409
-        assert orch_client.get(f"/incidents/{inc_race}").json() == final_state
+        assert orch_client.get(f"/incidents/{inc_race}", headers=valid_hdrs).json() == final_state
         assert exec_counter["count"] == 1
         assert gw_confirm_counter["count"] == 1
 
@@ -242,8 +244,10 @@ def test_docker_mode_no_fallback_timeout_cleanup_and_hash_rebuild(safety_clients
     assert st_mode_log.status == orch_main.IncidentStatus.failed
     assert any("mode=docker" in e for e in st_mode_log.event_log)
 
+    inc_host = "inc-host-log"
+    faults.inject_memory_pressure(inc_host)
     st_host_log = orch_main.IncidentState(
-        incident_id=inc_nodock,
+        incident_id=inc_host,
         description="Host mode log test",
         status=orch_main.IncidentStatus.awaiting_approval,
         proposed_action={"action_type": "restart_service", "target": "orders", "reasoning": "r"},

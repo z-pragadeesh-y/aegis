@@ -273,7 +273,7 @@ def test_orchestrator_wired_docker_target_end_to_end(remediation_lab, isolated_e
                 deadline = time.time() + 30.0
                 st = {}
                 while time.time() < deadline:
-                    st = orch_client.get(f"/incidents/{inc_id}").json()
+                    st = orch_client.get(f"/incidents/{inc_id}", headers=hdrs).json()
                     if st.get("status") in ("awaiting_approval", "failed", "done"):
                         break
                     time.sleep(0.1)
@@ -286,7 +286,7 @@ def test_orchestrator_wired_docker_target_end_to_end(remediation_lab, isolated_e
                 final_st = {}
                 deadline2 = time.time() + 45.0
                 while time.time() < deadline2:
-                    final_st = orch_client.get(f"/incidents/{inc_id}").json()
+                    final_st = orch_client.get(f"/incidents/{inc_id}", headers=hdrs).json()
                     if final_st.get("status") in ("done", "failed"):
                         break
                     time.sleep(0.2)

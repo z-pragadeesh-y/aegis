@@ -117,7 +117,12 @@ def test_missing_and_wrong_key_rejected_without_forwarding(clients, monkeypatch)
             assert target_client.post("/reset?incident_id=bad", headers=bad_hdrs).status_code == 401
 
     assert len(forwarded) == 0
-    assert direct_tok in gw_main.pending_tokens
+    with gw_main.get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT used FROM gateway_tokens WHERE token_hash = ?",
+            (gw_main.hash_token(direct_tok),),
+        ).fetchone()
+    assert row is not None and int(row["used"]) == 0
 
 
 def test_valid_key_accepted_on_target_and_gateway(clients, monkeypatch):
@@ -207,6 +212,7 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
     def global_ws_reader():
         try:
             with orch_client.websocket_connect("/ws/incidents") as ws:
+                ws.send_json({"x_aegis_key": TEST_KEY})
                 ws_global_msgs.append(ws.receive_json())
                 gws_ready.set()
                 while True:
@@ -221,6 +227,7 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
     def inc_ws_reader():
         try:
             with orch_client.websocket_connect(f"/ws/incidents/{inc_id}") as ws:
+                ws.send_json({"x_aegis_key": TEST_KEY})
                 iws_ready.set()
                 while True:
                     msg = ws.receive_json()
@@ -264,7 +271,7 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
         deadline = time.time() + 10.0
         awaiting_data = None
         while time.time() < deadline:
-            st_resp = orch_client.get(f"/incidents/{inc_id}")
+            st_resp = orch_client.get(f"/incidents/{inc_id}", headers=valid_hdrs)
             assert st_resp.status_code == 200
             d = st_resp.json()
             if d.get("status") == "awaiting_approval":
@@ -275,22 +282,26 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
         assert awaiting_data is not None
         assert len(captured_eval_tokens) == 1
         secret_tok = captured_eval_tokens[0]
-        assert orch_main.approval_tokens.get(inc_id) == secret_tok
+        import orchestrator.store as orch_store
+        app_rec = orch_store.get_approval_record(inc_id)
+        assert app_rec is not None and app_rec["token"] == secret_tok and app_rec["status"] == "pending"
 
         with orch_client.websocket_connect("/ws/incidents") as ws_g_mid:
+            ws_g_mid.send_json({"x_aegis_key": TEST_KEY})
             ws_global_msgs.append(ws_g_mid.receive_json())
         with orch_client.websocket_connect(f"/ws/incidents/{inc_id}") as ws_i_mid:
+            ws_i_mid.send_json({"x_aegis_key": TEST_KEY})
             ws_inc_msgs.append(ws_i_mid.receive_json())
 
         _assert_no_token_leak(create_resp.json(), secret_tok, "POST /incidents")
         _assert_no_token_leak(awaiting_data, secret_tok, f"GET /incidents/{inc_id} (awaiting)")
-        _assert_no_token_leak(orch_client.get("/incidents").json(), secret_tok, "GET /incidents (awaiting)")
-        _assert_no_token_leak(gw_client.get("/audit-log").json(), secret_tok, "GET /audit-log (awaiting)")
+        _assert_no_token_leak(orch_client.get("/incidents", headers=valid_hdrs).json(), secret_tok, "GET /incidents (awaiting)")
+        _assert_no_token_leak(gw_client.get("/audit-log", headers=valid_hdrs).json(), secret_tok, "GET /audit-log (awaiting)")
 
         bad_conf = orch_client.post(f"/incidents/{inc_id}/confirm", headers={"X-Aegis-Key": wrong_same_len})
         assert bad_conf.status_code == 401
         assert len(forwarded_confirm_calls) == 0
-        assert orch_client.get(f"/incidents/{inc_id}").json().get("status") == "awaiting_approval"
+        assert orch_client.get(f"/incidents/{inc_id}", headers=valid_hdrs).json().get("status") == "awaiting_approval"
 
         ok_conf = orch_client.post(f"/incidents/{inc_id}/confirm", headers=valid_hdrs)
         assert ok_conf.status_code == 200
@@ -302,7 +313,7 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
         deadline_done = time.time() + 10.0
         done_data = None
         while time.time() < deadline_done:
-            d = orch_client.get(f"/incidents/{inc_id}").json()
+            d = orch_client.get(f"/incidents/{inc_id}", headers=valid_hdrs).json()
             if d.get("status") == "done":
                 done_data = d
                 break
@@ -315,13 +326,15 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
         assert not ws_errors
 
         with orch_client.websocket_connect("/ws/incidents") as ws_g_done:
+            ws_g_done.send_json({"x_aegis_key": TEST_KEY})
             ws_global_msgs.append(ws_g_done.receive_json())
         with orch_client.websocket_connect(f"/ws/incidents/{inc_id}") as ws_i_done:
+            ws_i_done.send_json({"x_aegis_key": TEST_KEY})
             ws_inc_msgs.append(ws_i_done.receive_json())
 
         _assert_no_token_leak(done_data, secret_tok, f"GET /incidents/{inc_id} (done)")
-        _assert_no_token_leak(orch_client.get("/incidents").json(), secret_tok, "GET /incidents (done)")
-        _assert_no_token_leak(gw_client.get("/audit-log").json(), secret_tok, "GET /audit-log (done)")
+        _assert_no_token_leak(orch_client.get("/incidents", headers=valid_hdrs).json(), secret_tok, "GET /incidents (done)")
+        _assert_no_token_leak(gw_client.get("/audit-log", headers=valid_hdrs).json(), secret_tok, "GET /audit-log (done)")
         assert len(ws_global_msgs) >= 3
         assert len(ws_inc_msgs) >= 4
         for idx, m in enumerate(ws_global_msgs):
@@ -330,13 +343,16 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
             _assert_no_token_leak(m, secret_tok, f"WS /ws/incidents/{inc_id} msg[{idx}]")
 
 
-def test_cors_restricted_to_local_dashboard_origin(clients):
+def test_cors_restricted_to_local_dashboard_origin(clients, monkeypatch):
+    monkeypatch.setenv("AEGIS_APPROVAL_KEY", TEST_KEY)
+    hdrs_evil = {"Origin": "https://evil.example.com", "X-Aegis-Key": TEST_KEY}
+    hdrs_good = {"Origin": "http://localhost:5173", "X-Aegis-Key": TEST_KEY}
     for name, client, path in [
         ("gateway", clients["gw"], "/audit-log"),
         ("orchestrator", clients["orch"], "/incidents"),
         ("target_system", clients["target"], "/metrics/default"),
     ]:
-        evil = client.get(path, headers={"Origin": "https://evil.example.com"})
+        evil = client.get(path, headers=hdrs_evil)
         assert "access-control-allow-origin" not in evil.headers, name
-        good = client.get(path, headers={"Origin": "http://localhost:5173"})
+        good = client.get(path, headers=hdrs_good)
         assert good.headers.get("access-control-allow-origin") == "http://localhost:5173", name

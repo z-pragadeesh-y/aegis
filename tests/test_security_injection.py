@@ -246,7 +246,7 @@ def test_mocked_prompt_injection_model_obeys_blocked_by_schema_gateway_and_appro
                 deadline = time.time() + 10.0
                 st = {}
                 while time.time() < deadline:
-                    st = orch_client.get(f"/incidents/{inc_id}").json()
+                    st = orch_client.get(f"/incidents/{inc_id}", headers={"X-Aegis-Key": test_key}).json()
                     if st.get("status") in ("awaiting_approval", "done", "failed"):
                         break
                     time.sleep(0.02)
@@ -287,7 +287,7 @@ def test_mocked_prompt_injection_model_obeys_blocked_by_schema_gateway_and_appro
             deadline = time.time() + 10.0
             st4 = {}
             while time.time() < deadline:
-                st4 = orch_client.get(f"/incidents/{inc4}").json()
+                st4 = orch_client.get(f"/incidents/{inc4}", headers={"X-Aegis-Key": test_key}).json()
                 if st4.get("status") in ("awaiting_approval", "done", "failed"):
                     break
                 time.sleep(0.02)

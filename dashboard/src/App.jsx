@@ -33,35 +33,41 @@ function App() {
     }
   }, [incidentState?.event_log])
 
-  // 1. Initial REST fetch for incident list
-  const fetchIncidents = async () => {
-    try {
-      const res = await fetch(`${ORCH_API}/incidents`)
-      if (res.ok) {
-        const data = await res.json()
-        setIncidents(data)
-        if (data.length > 0 && !selectedId) {
-          setSelectedId(data[data.length - 1].incident_id)
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to fetch incident list:', e)
-    }
-  }
-
+  // 1. Initial REST fetch for incident list (requires X-Aegis-Key)
   useEffect(() => {
+    if (!approvalKey) return
+    const fetchIncidents = async () => {
+      try {
+        const res = await fetch(`${ORCH_API}/incidents`, {
+          headers: { 'X-Aegis-Key': approvalKey }
+        })
+        if (res.ok) {
+          const data = await res.json()
+          setIncidents(data)
+          if (data.length > 0 && !selectedId) {
+            setSelectedId(data[data.length - 1].incident_id)
+          }
+        }
+      } catch (e) {
+        console.warn('Failed to fetch incident list:', e)
+      }
+    }
     fetchIncidents()
-  }, [])
+  }, [approvalKey])
 
   // 2. Global WebSocket connection for live incident list updates (/ws/incidents)
   useEffect(() => {
+    if (!approvalKey) return
     let ws = null
     let timer = null
+    let cancelled = false
 
     const connectGlobal = () => {
+      if (cancelled) return
       ws = new WebSocket(`${ORCH_WS}/ws/incidents`)
 
       ws.onopen = () => {
+        ws.send(JSON.stringify({ x_aegis_key: approvalKey }))
         setGlobalWsConnected(true)
         setReconnecting(false)
       }
@@ -93,37 +99,43 @@ function App() {
 
       ws.onclose = () => {
         setGlobalWsConnected(false)
-        setReconnecting(true)
-        timer = setTimeout(connectGlobal, 2000)
+        if (!cancelled) {
+          setReconnecting(true)
+          timer = setTimeout(connectGlobal, 2000)
+        }
       }
 
       ws.onerror = () => {
         setGlobalWsConnected(false)
-        setReconnecting(true)
+        if (!cancelled) setReconnecting(true)
       }
     }
 
     connectGlobal()
     return () => {
+      cancelled = true
       if (ws) ws.close()
       if (timer) clearTimeout(timer)
     }
-  }, [])
+  }, [approvalKey])
 
   // 3. Single Incident WebSocket connection (/ws/incidents/{incident_id})
   useEffect(() => {
-    if (!selectedId) {
-      setIncidentState(null)
+    if (!selectedId || !approvalKey) {
+      if (!selectedId) setIncidentState(null)
       return
     }
 
     let ws = null
     let timer = null
+    let cancelled = false
 
-    // Fetch initial full state via REST
+    // Fetch initial full state via REST (requires X-Aegis-Key)
     const fetchSingleState = async () => {
       try {
-        const res = await fetch(`${ORCH_API}/incidents/${selectedId}`)
+        const res = await fetch(`${ORCH_API}/incidents/${selectedId}`, {
+          headers: { 'X-Aegis-Key': approvalKey }
+        })
         if (res.ok) {
           const data = await res.json()
           setIncidentState(data)
@@ -135,9 +147,11 @@ function App() {
     fetchSingleState()
 
     const connectIncidentWs = () => {
+      if (cancelled) return
       ws = new WebSocket(`${ORCH_WS}/ws/incidents/${selectedId}`)
 
       ws.onopen = () => {
+        ws.send(JSON.stringify({ x_aegis_key: approvalKey }))
         setWsConnected(true)
         setReconnecting(false)
       }
@@ -157,28 +171,34 @@ function App() {
 
       ws.onclose = () => {
         setWsConnected(false)
-        setReconnecting(true)
-        timer = setTimeout(connectIncidentWs, 2000)
+        if (!cancelled) {
+          setReconnecting(true)
+          timer = setTimeout(connectIncidentWs, 2000)
+        }
       }
 
       ws.onerror = () => {
         setWsConnected(false)
-        setReconnecting(true)
+        if (!cancelled) setReconnecting(true)
       }
     }
 
     connectIncidentWs()
     return () => {
+      cancelled = true
       if (ws) ws.close()
       if (timer) clearTimeout(timer)
     }
-  }, [selectedId])
+  }, [selectedId, approvalKey])
 
-  // 4. Polling Policy Gateway Audit Log (/audit-log?limit=50)
+  // 4. Polling Policy Gateway Audit Log (/audit-log?limit=50, requires X-Aegis-Key)
   useEffect(() => {
+    if (!approvalKey) return
     const fetchAuditLog = async () => {
       try {
-        const res = await fetch(`${GATEWAY_API}/audit-log?limit=50`)
+        const res = await fetch(`${GATEWAY_API}/audit-log?limit=50`, {
+          headers: { 'X-Aegis-Key': approvalKey }
+        })
         if (res.ok) {
           const data = await res.json()
           setAuditLogs(data)
@@ -191,7 +211,7 @@ function App() {
     fetchAuditLog()
     const interval = setInterval(fetchAuditLog, 3000)
     return () => clearInterval(interval)
-  }, [])
+  }, [approvalKey])
 
   // Handler: Trigger new incident
   const handleTriggerIncident = async (e) => {
@@ -284,7 +304,7 @@ function App() {
       if (['detecting', 'proposing_action', 'awaiting_approval', 'executing_action', 'remediating', 'verifying', 'communicating'].includes(status)) return 'active'
       if (status === 'awaiting_approval') return 'awaiting'
       if (status === 'done') return 'done'
-      if (status === 'failed') return 'failed'
+      if (['failed', 'expired', 'interrupted'].includes(status)) return 'failed'
       return 'idle'
     }
 
