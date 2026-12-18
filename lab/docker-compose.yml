@@ -1,0 +1,104 @@
+services:
+  store:
+    image: aegis-lab:v1
+    environment:
+      - ROLE=store
+    ports:
+      - "127.0.0.1:18082:8000"
+    networks:
+      - lab_net
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    user: "10001:10001"
+    privileged: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  orders:
+    image: ${ORDERS_IMAGE:-aegis-lab:v1}
+    environment:
+      - ROLE=orders
+      - STORE_URL=http://store:8000
+      - STORE_TIMEOUT_SEC=0.8
+      - ORDERS_BUG_RATE=${ORDERS_BUG_RATE:-1.0}
+    ports:
+      - "127.0.0.1:18081:8000"
+    networks:
+      - lab_net
+    depends_on:
+      - store
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    user: "10001:10001"
+    privileged: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  web:
+    image: aegis-lab:v1
+    environment:
+      - ROLE=web
+      - ORDERS_URL=http://orders:8000
+    ports:
+      - "127.0.0.1:18080:8000"
+    networks:
+      - lab_net
+    depends_on:
+      - orders
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    user: "10001:10001"
+    privileged: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  loadgen:
+    image: aegis-lab:v1
+    environment:
+      - ROLE=loadgen
+      - WEB_URL=http://web:8000
+      - LOADGEN_INTERVAL_SEC=0.25
+    ports:
+      - "127.0.0.1:18083:8000"
+    networks:
+      - lab_net
+    depends_on:
+      - web
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    user: "10001:10001"
+    privileged: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+networks:
+  lab_net:
+    driver: bridge

@@ -27,12 +27,14 @@ def pytest_configure(config):
         "QDRANT_URL",
         "AEGIS_MODELS",
         "AEGIS_VERIFIER_LLM",
+        "AEGIS_TARGET",
     ):
         _ORIG_ENV[k] = os.environ.get(k)
     os.environ["SQLITE_DB_PATH"] = os.path.join(_BOOT_TMPDIR, "boot_audit.db")
     os.environ.pop("AEGIS_APPROVAL_KEY", None)
     os.environ.pop("AEGIS_MODELS", None)
     os.environ.pop("AEGIS_VERIFIER_LLM", None)
+    os.environ.pop("AEGIS_TARGET", None)
 
     import dotenv
 
