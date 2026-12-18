@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import uuid
 import numpy as np
 from datetime import datetime, timezone
@@ -18,16 +19,48 @@ ERROR_RATE_HIGH_THRESHOLD = 0.05
 RESPONSE_TIME_HIGH_THRESHOLD_MS = 500.0
 
 
+def _normalize_error_pattern(line: str) -> str:
+    txt = str(line).strip()
+    # Normalize transient upstream exception names (e.g. ReadError vs ConnectError) to the stable error prefix
+    if txt.startswith("ERROR: Orders upstream unreachable:"):
+        return "ERROR: Orders upstream unreachable"
+    if txt.startswith("ERROR: Upstream store connection failed:"):
+        return "ERROR: Upstream store connection failed"
+    txt = re.sub(r"\binc-[a-zA-Z0-9_-]+\b", "<incident>", txt)
+    txt = re.sub(r"\b[0-9a-f]{8,}\b", "<id>", txt)
+    return txt
+
+
 def build_symptom_key(metrics: Dict[str, Any]) -> str:
     """
     Builds a canonical symptom_key from telemetry metrics (without incident_id or fault name).
-    High/normal thresholds:
-      - cpu_percent >= 70.0 -> 'high' else 'normal'
-      - memory_percent >= 70.0 -> 'high' else 'normal'
-      - error_rate >= 0.05 -> 'high' else 'normal'
-      - response_time_ms >= 500.0 -> 'high' else 'normal'
-    Includes boolean connectivity, boolean instance_serving, and sorted log lines.
+    Supports both multi-service Docker lab snapshots ('services' key) and SimTarget flat dicts.
     """
+    services = metrics.get("services")
+    if isinstance(services, dict) and any(k in services for k in ("web", "orders", "store")):
+        svc_summary: Dict[str, Any] = {}
+        for svc_name in ("web", "orders", "store", "loadgen"):
+            svc = services.get(svc_name) or {}
+            err_lines = sorted(
+                {
+                    _normalize_error_pattern(ln)
+                    for ln in (svc.get("recent_log_lines") or [])
+                    if str(ln).upper().startswith("ERROR:")
+                }
+            )
+            svc_summary[svc_name] = {
+                "state": str(svc.get("state", "unknown")).lower(),
+                "oom": bool(svc.get("oom_killed", False)),
+                "net": bool(svc.get("network_connected", True)),
+                "health_ok": bool(svc.get("health_ok", True)),
+                "cpu_high": float(svc.get("cpu_percent") or 0.0) >= CPU_HIGH_THRESHOLD,
+                "mem_high": float(svc.get("memory_percent") or 0.0) >= MEMORY_HIGH_THRESHOLD,
+                "lat_high": float(svc.get("health_latency_ms") or 0.0) >= 250.0,
+                "err_high": float(svc.get("error_rate") or 0.0) >= ERROR_RATE_HIGH_THRESHOLD,
+                "err_pattern": err_lines,
+            }
+        return json.dumps({"topology": "lab", "services": svc_summary}, sort_keys=True)
+
     cpu_bucket = "high" if float(metrics.get("cpu_percent", 0.0)) >= CPU_HIGH_THRESHOLD else "normal"
     mem_bucket = "high" if float(metrics.get("memory_percent", 0.0)) >= MEMORY_HIGH_THRESHOLD else "normal"
     err_bucket = "high" if float(metrics.get("error_rate", 0.0)) >= ERROR_RATE_HIGH_THRESHOLD else "normal"
@@ -120,14 +153,19 @@ def remember(
     point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{incident_id}_{datetime.now(timezone.utc).timestamp()}"))
     symptom_key = build_symptom_key(metrics) if metrics is not None else None
 
+    resolved_flag = str(outcome).lower() in ("resolved", "success")
     payload = {
         "incident_id": incident_id,
         "fault_signature": fault_signature,
         "symptom_key": symptom_key,
         "action_taken": action_taken,
+        "action": (action_taken or {}).get("action_type"),
+        "target": (action_taken or {}).get("target"),
         "outcome": outcome,
         "resolution_time_seconds": float(resolution_time_seconds),
         "hit_count": 1,
+        "success_count": 1 if resolved_flag else 0,
+        "failure_count": 0 if resolved_flag else 1,
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
 
@@ -184,14 +222,19 @@ def recall(
             outcome = str(payload.get("outcome", "")).lower()
             stored_key = payload.get("symptom_key")
             score = float(getattr(res, "score", 0.0))
+            success_count = int(payload.get("success_count", 1 if outcome in ("resolved", "success") else 0))
+            failure_count = int(payload.get("failure_count", 0))
             if (
                 outcome in ("resolved", "success")
                 and score >= similarity_threshold
                 and isinstance(stored_key, str)
                 and len(stored_key) > 0
                 and stored_key == expected_symptom_key
+                and success_count >= 1
+                and failure_count == 0
             ):
                 result_payload = payload.copy()
+                result_payload["point_id"] = str(res.id)
                 result_payload["confidence"] = score
                 result_payload["similarity_score"] = score
                 return result_payload
@@ -200,6 +243,40 @@ def recall(
         pass
 
     return None
+
+
+def record_memory_outcome(point_id: str, success: bool) -> Optional[Dict[str, Any]]:
+    """
+    Updates a recalled Qdrant memory point's success_count or failure_count after execution.
+    When failure_count > 0, recall() permanently skips the entry so failed fixes are never fast-pathed again.
+    """
+    if not point_id:
+        return None
+    client = get_qdrant_client()
+    try:
+        points = client.retrieve(
+            collection_name=COLLECTION_NAME,
+            ids=[point_id],
+            with_payload=True,
+            with_vectors=True,
+        )
+        if not points:
+            return None
+        pt = points[0]
+        payload = dict(pt.payload or {})
+        if success:
+            payload["success_count"] = int(payload.get("success_count", 1)) + 1
+            payload["hit_count"] = int(payload.get("hit_count", 1)) + 1
+        else:
+            payload["failure_count"] = int(payload.get("failure_count", 0)) + 1
+            payload["last_failed_at"] = datetime.now(timezone.utc).isoformat()
+        client.upsert(
+            collection_name=COLLECTION_NAME,
+            points=[PointStruct(id=pt.id, vector=pt.vector, payload=payload)],
+        )
+        return {"point_id": str(pt.id), "payload": payload}
+    except Exception:
+        return None
 
 def consolidate(similarity_threshold: float = 0.95) -> Dict[str, Any]:
     """

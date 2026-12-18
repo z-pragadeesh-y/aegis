@@ -17,6 +17,11 @@ load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
 logger = logging.getLogger(__name__)
 
+
+class OutputValidationError(ValueError):
+    """Raised when an LLM response fails JSON or Pydantic schema validation."""
+    pass
+
 DEFAULT_BASE_MODELS: List[str] = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
 T = TypeVar("T", bound=BaseModel)
 
@@ -265,6 +270,8 @@ def _execute_with_model_chain(
                 set_last_model_used(answered_model)
                 logger.info("[LLM] agent=%s answered_model=%s", agent_name, answered_model)
                 return parsed
+            except OutputValidationError:
+                raise
             except Exception as exc:
                 rl_kind = classify_rate_limit(exc)
                 if rl_kind == "daily":
@@ -350,8 +357,11 @@ def call_structured_llm(
 
     def _parse(raw_content: str) -> T:
         cleaned = _strip_reasoning_and_fences(raw_content)
-        data = json.loads(cleaned)
-        return model_cls(**data)
+        try:
+            data = json.loads(cleaned)
+            return model_cls(**data)
+        except Exception as exc:
+            raise OutputValidationError(f"Invalid structured output for {agent_name}: {exc}") from exc
 
     return _execute_with_model_chain(
         agent_name=agent_name,

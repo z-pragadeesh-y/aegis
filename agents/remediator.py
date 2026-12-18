@@ -7,9 +7,9 @@ from typing import Any, Dict, List, Optional
 import httpx
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from agents.llm import call_structured_llm
+from agents.llm import OutputValidationError, call_structured_llm
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
@@ -127,6 +127,17 @@ def load_valid_action_types(rules_file_path: Optional[str] = None) -> List[str]:
 
 
 ALLOWED_TARGETS = ("web", "orders", "store")
+REMEDIATOR_CATALOG_ACTIONS = (
+    "throttle_process",
+    "trigger_circuit_breaker",
+    "reroute_traffic",
+    "restart_service",
+    "restart_instance",
+    "rollback_deploy",
+    "replace_instance",
+    "read_logs",
+    "read_metrics",
+)
 
 
 class RemediatorAction(BaseModel):
@@ -175,9 +186,12 @@ def propose_remediation(
 ) -> RemediatorAction:
     """
     Given Detective's diagnosis, calls the shared Groq LLM chain to propose a remediation action
-    guided by the SRE Action Catalog and dynamic action_type enum from rules.yaml.
+    validated against RemediatorAction schema and the action catalog.
+    Retries ONCE on invalid output, then fails closed cleanly.
     """
-    valid_actions = load_valid_action_types()
+    valid_actions = [a for a in load_valid_action_types() if a in REMEDIATOR_CATALOG_ACTIONS]
+    if not valid_actions:
+        valid_actions = list(REMEDIATOR_CATALOG_ACTIONS)
 
     remediator_schema = {
         "type": "object",
@@ -185,7 +199,7 @@ def propose_remediation(
             "action_type": {
                 "type": "string",
                 "enum": valid_actions,
-                "description": "Action type to take",
+                "description": "Action type from the non-destructive SRE Action Catalog",
             },
             "target": {
                 "type": "string",
@@ -205,28 +219,53 @@ def propose_remediation(
     if desired_action_type and desired_action_type in valid_actions:
         hint_str = f"Operator hint: prefer action_type '{desired_action_type}' if safe.\n\n"
 
-    prompt = (
+    base_prompt = (
         "You are Remediator Agent in Aegis AI Incident Response Swarm.\n"
         f"Based on Detective Agent's diagnosis:\n{json.dumps(diagnosis_dict, indent=2)}\n\n"
         f"{hint_str}"
         f"{ACTION_CATALOG}\n\n"
         f"Allowed action_type values: {valid_actions}.\n"
         f"Allowed target services: {list(ALLOWED_TARGETS)} (never target 'loadgen').\n"
+        "Target the root_cause_service when actionable (e.g. 'store' if store crashed/slow, 'orders' if orders OOM/CPU/v2 bug). "
         "Select the single least-disruptive action and target service that fixes the diagnosed symptom. "
         "Provide action_type, target, and reasoning."
     )
 
-    return call_structured_llm(
-        agent_name="Remediator Agent",
-        system_prompt=(
-            f"You are a specialist SRE Remediator agent. Output JSON with fields: "
-            f"action_type (one of {valid_actions}), target (one of {list(ALLOWED_TARGETS)}), reasoning (string)."
-        ),
-        user_prompt=prompt,
-        schema_name="remediator_action",
-        json_schema=remediator_schema,
-        model_cls=RemediatorAction,
-        api_key=api_key,
+    last_err: Optional[Exception] = None
+    for attempt in range(2):
+        prompt = base_prompt
+        if attempt == 1 and last_err is not None:
+            prompt = (
+                f"{base_prompt}\n\n"
+                f"CORRECTION REQUIRED: Your previous output was rejected ({last_err}). "
+                f"You MUST return valid JSON with action_type in {valid_actions}, "
+                f"target in {list(ALLOWED_TARGETS)}, and non-empty reasoning."
+            )
+        try:
+            action = call_structured_llm(
+                agent_name="Remediator Agent",
+                system_prompt=(
+                    f"You are a specialist SRE Remediator agent. Output JSON with fields: "
+                    f"action_type (one of {valid_actions}), target (one of {list(ALLOWED_TARGETS)}), reasoning (string)."
+                ),
+                user_prompt=prompt,
+                schema_name="remediator_action",
+                json_schema=remediator_schema,
+                model_cls=RemediatorAction,
+                api_key=api_key,
+            )
+            if action.action_type not in REMEDIATOR_CATALOG_ACTIONS:
+                raise OutputValidationError(
+                    f"Proposed action '{action.action_type}' is not allowed in the Remediator Action Catalog"
+                )
+            return action
+        except (OutputValidationError, ValidationError, json.JSONDecodeError) as exc:
+            last_err = exc
+            logger.warning("[Remediator] Validation attempt %d failed: %s", attempt + 1, exc)
+            continue
+
+    raise ValueError(
+        f"Remediator Agent failed closed after 1 retry (no valid action proposed): {last_err}"
     )
 
 

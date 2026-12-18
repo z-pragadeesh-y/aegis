@@ -466,6 +466,9 @@ function App() {
             {isFullPath && (
               <div className="path-badge full-path">🧠 Full Reasoning Path</div>
             )}
+            {incidentState?.needs_human_review && (
+              <div className="path-badge human-review">⚠️ Needs Human Review</div>
+            )}
           </div>
 
           <div className="main-grid" style={{ marginTop: '16px' }}>
@@ -490,7 +493,23 @@ function App() {
                   <div className="agent-role">Telemetry Analyzer & Root Cause Diagnoser</div>
                   {incidentState?.diagnosis && (
                     <div className="agent-detail">
-                      Root Cause: {incidentState.diagnosis.root_cause} (Conf: {incidentState.diagnosis.confidence})
+                      <div>
+                        Service: <strong>{incidentState.diagnosis.root_cause_service || 'unknown'}</strong> | Conf:{' '}
+                        <strong>{incidentState.diagnosis.confidence}</strong>
+                        {incidentState?.needs_human_review && (
+                          <span style={{ color: '#fbbf24', marginLeft: '8px' }}>[NEEDS HUMAN REVIEW]</span>
+                        )}
+                      </div>
+                      <div>Root Cause: {incidentState.diagnosis.root_cause}</div>
+                      {Array.isArray(incidentState.diagnosis.evidence) && incidentState.diagnosis.evidence.length > 0 && (
+                        <ul className="evidence-list">
+                          {incidentState.diagnosis.evidence.map((ev, idx) => (
+                            <li key={idx}>
+                              [{ev.service} · {ev.source}] <code>{ev.quote_or_field}</code> — {ev.why}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
                   )}
                   {isFastPath && (

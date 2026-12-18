@@ -388,6 +388,19 @@ body {
   border: 1px solid #3b82f6;
 }
 
+.path-badge.human-review {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  border: 1px solid #f59e0b;
+}
+
+.evidence-list {
+  margin: 6px 0 0 16px;
+  padding: 0;
+  font-size: 0.78rem;
+  color: #cbd5e1;
+}
+
 /* Approval Card */
 .approval-card {
   background: linear-gradient(135deg, #2a1f0c, #1f1809);

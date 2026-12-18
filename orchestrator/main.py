@@ -20,7 +20,7 @@ from agents.remediator import propose_remediation, submit_to_policy_gateway, Rem
 from sandbox.executor import execute_action_in_sandbox
 from agents.verifier import verify_remediation, is_verifier_llm_enabled, VerifierResult
 from agents.communicator import generate_postmortem
-from memory_engine.memory import recall as memory_recall, remember as memory_remember
+from memory_engine.memory import recall as memory_recall, remember as memory_remember, record_memory_outcome
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
@@ -52,6 +52,8 @@ class IncidentState(BaseModel):
     proposed_action: Optional[Dict[str, Any]] = None
     policy_verdict: Optional[Dict[str, Any]] = None
     verification: Optional[Dict[str, Any]] = None
+    needs_human_review: bool = False
+    recalled_memory_point_id: Optional[str] = None
     postmortem: Optional[str] = None
     event_log: List[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -310,7 +312,7 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
         state.status = IncidentStatus.failed
         return
 
-    # 6. Set terminal state & store memory on genuine success
+    # 6. Set terminal state & store/demote memory strictly based on verified recovery & confidence
     if verifier_res.resolved:
         elapsed_sec = max(0.1, round(time.time() - start_time, 2))
         root_cause = (state.diagnosis or {}).get("root_cause", "")
@@ -320,28 +322,44 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
         pre_cpu = before_metrics.get("cpu_percent", 0.0)
         pre_err = before_metrics.get("error_rate", 0.0)
         fault_sig = f"Description: {state.description} | Metrics: status={before_metrics.get('status')}, cpu={pre_cpu}%, error_rate={pre_err}"
+        diag_conf = str((state.diagnosis or {}).get("confidence", "")).lower()
 
-        try:
-            t_rem_start = time.time()
-            log_event(state, f"[MEMORY ENGINE] Starting memory_remember write for incident '{state.incident_id}'...")
-            memory_remember(
-                incident_id=state.incident_id,
-                fault_signature=fault_sig,
-                action_taken=action_dict,
-                outcome="resolved",
-                resolution_time_seconds=elapsed_sec,
-                metrics=before_metrics,
-            )
-            t_rem_elapsed = (time.time() - t_rem_start) * 1000.0
-            log_event(state, f"[MEMORY ENGINE] Successfully stored resolution memory for incident '{state.incident_id}' in {t_rem_elapsed:.1f}ms (resolution_time: {elapsed_sec}s)")
-        except Exception as me_err:
-            log_event(state, f"[MEMORY ENGINE] Warning: Failed to store memory: {me_err}")
+        if state.recalled_memory_point_id:
+            try:
+                record_memory_outcome(state.recalled_memory_point_id, success=True)
+                log_event(state, f"[MEMORY ENGINE] Incremented success_count for recalled memory '{state.recalled_memory_point_id}'")
+            except Exception as me_err:
+                log_event(state, f"[MEMORY ENGINE] Warning: Failed to update recalled memory success: {me_err}")
+        elif state.needs_human_review or diag_conf == "low":
+            log_event(state, f"[MEMORY ENGINE] Skipping memory write for '{state.incident_id}' (confidence=low / needs_human_review=True)")
+        else:
+            try:
+                t_rem_start = time.time()
+                log_event(state, f"[MEMORY ENGINE] Starting memory_remember write for incident '{state.incident_id}'...")
+                memory_remember(
+                    incident_id=state.incident_id,
+                    fault_signature=fault_sig,
+                    action_taken=action_dict,
+                    outcome="resolved",
+                    resolution_time_seconds=elapsed_sec,
+                    metrics=before_metrics,
+                )
+                t_rem_elapsed = (time.time() - t_rem_start) * 1000.0
+                log_event(state, f"[MEMORY ENGINE] Successfully stored resolution memory for incident '{state.incident_id}' in {t_rem_elapsed:.1f}ms (resolution_time: {elapsed_sec}s)")
+            except Exception as me_err:
+                log_event(state, f"[MEMORY ENGINE] Warning: Failed to store memory: {me_err}")
 
         # Set status = done ONLY after memory_remember has completed writing
         state.status = IncidentStatus.done
         log_event(state, "Incident successfully resolved and verified.")
 
     else:
+        if state.recalled_memory_point_id:
+            try:
+                record_memory_outcome(state.recalled_memory_point_id, success=False)
+                log_event(state, f"[MEMORY ENGINE] Demoted failed fast-path memory '{state.recalled_memory_point_id}' (failure_count incremented)")
+            except Exception as me_err:
+                log_event(state, f"[MEMORY ENGINE] Warning: Failed to demote recalled memory: {me_err}")
         state.status = IncidentStatus.failed
         log_event(state, f"Incident verification failed: {verifier_res.summary}")
 
@@ -382,6 +400,7 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
         recalled_action = recalled_memory["action_taken"]
         confidence = recalled_memory.get("confidence", 0.0)
         past_inc_id = recalled_memory.get("incident_id", "unknown")
+        state.recalled_memory_point_id = recalled_memory.get("point_id")
 
         log_event(
             state,
@@ -401,7 +420,18 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
             diagnosis: DetectiveDiagnosis = analyze_incident(state.metrics)
             det_model = get_last_model_used() or "unknown"
             state.diagnosis = diagnosis.model_dump()
-            log_event(state, f"Detective diagnosis (model={det_model}): root_cause='{diagnosis.root_cause}', confidence={diagnosis.confidence}")
+            if diagnosis.confidence == "low":
+                state.needs_human_review = True
+                log_event(
+                    state,
+                    f"Flagged incident '{state.incident_id}' as needs_human_review=True "
+                    f"(confidence=low, verified_evidence={diagnosis.verified_evidence_count}, dropped_evidence={diagnosis.dropped_evidence_count})"
+                )
+            log_event(
+                state,
+                f"Detective diagnosis (model={det_model}): service={diagnosis.root_cause_service}, "
+                f"root_cause='{diagnosis.root_cause}', confidence={diagnosis.confidence}"
+            )
         except Exception as e:
             log_event(state, f"Detective Agent failed: {e}")
             state.status = IncidentStatus.failed

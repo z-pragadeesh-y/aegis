@@ -226,7 +226,23 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
         llm_api_calls.append({"model": kwargs["model"], "sys": sys_txt[:40]})
         if "detective" in sys_txt:
             return _make_completion(
-                json.dumps({"root_cause": "Worker thread CPU contention", "confidence": 0.94}),
+                json.dumps(
+                    {
+                        "root_cause_service": "orders",
+                        "root_cause": "Worker thread CPU contention",
+                        "evidence": [
+                            {
+                                "service": "system",
+                                "source": "metric",
+                                "quote_or_field": "cpu_percent",
+                                "why": "CPU saturation observed",
+                            }
+                        ],
+                        "affected_services": ["orders"],
+                        "confidence": "high",
+                        "alternatives": [],
+                    }
+                ),
                 kwargs["model"],
             )
         if "remediator" in sys_txt:
