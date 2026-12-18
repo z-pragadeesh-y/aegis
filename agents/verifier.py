@@ -3,14 +3,17 @@ import os
 from typing import Any, Dict, Optional
 
 import groq  # preserved so tests patching agents.verifier.groq.Groq affect shared helper
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agents.llm import call_structured_llm, set_last_model_used
+from agents.sanitize import format_untrusted_logs_block, split_snapshot_facts_and_logs
 
 
 class VerifierResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     resolved: bool
-    summary: str
+    summary: str = Field(max_length=500)
     confidence: float = Field(ge=0.0, le=1.0)
 
     @field_validator("summary")
@@ -75,11 +78,16 @@ def verify_remediation(
             )
         return VerifierResult(resolved=det_resolved, summary=summary, confidence=1.0)
 
+    before_facts, before_logs = split_snapshot_facts_and_logs(before_metrics, max_lines=6, max_line_len=180)
+    after_facts, after_logs = split_snapshot_facts_and_logs(after_metrics, max_lines=6, max_line_len=180)
+    logs_block = format_untrusted_logs_block(before_logs + after_logs, max_lines=10, max_line_len=180)
+
     prompt = (
         "You are Verifier Agent in Aegis AI Incident Response Swarm.\n"
         f"Executed Action: '{action_type}'\n"
-        f"Before Metrics:\n{json.dumps(before_metrics, indent=2)}\n\n"
-        f"After Metrics:\n{json.dumps(after_metrics, indent=2)}\n\n"
+        f"Before Metrics:\n{json.dumps(before_facts, indent=2)}\n\n"
+        f"After Metrics:\n{json.dumps(after_facts, indent=2)}\n\n"
+        f"{logs_block}\n\n"
         "Determine if the incident is resolved. Output JSON matching the schema."
     )
 

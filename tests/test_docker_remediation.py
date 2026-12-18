@@ -39,14 +39,22 @@ def _require_docker():
 
 def test_action_schema_and_label_guard_rejects_loadgen_and_unknown_targets(monkeypatch):
     for good in ("web", "orders", "store"):
-        act = RemediatorAction(
+        act_r = RemediatorAction(
             action_type="restart_service",
             target=good,
             reasoning="Restart impaired service",
+        )
+        assert act_r.target == good
+        assert act_r.params == {}
+
+        act_t = RemediatorAction(
+            action_type="throttle_process",
+            target=good,
+            reasoning="Throttle CPU saturated container",
             params={"cpus": 0.2},
         )
-        assert act.target == good
-        assert act.params == {"cpus": 0.2}
+        assert act_t.target == good
+        assert act_t.params == {"cpus": 0.2}
 
     for bad in ("loadgen", "unknown", "postgres", ""):
         with pytest.raises((ValidationError, ValueError)):

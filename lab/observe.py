@@ -152,6 +152,7 @@ def _observe_one_service(client, service: str, since_ts: Optional[int] = None) -
             "restart_count": 0,
             "oom_killed": False,
             "network_connected": False,
+            "image_version": "unknown",
             "cpu_percent": 0.0,
             "memory_percent": 0.0,
             "memory_mb": 0.0,
@@ -191,12 +192,23 @@ def _observe_one_service(client, service: str, since_ts: Optional[int] = None) -
 
     logs_info = _parse_recent_logs(container, since_ts=since_ts)
 
+    cfg = attrs.get("Config") or {}
+    image_tag = str(cfg.get("Image") or "")
+    image_version = image_tag.rsplit(":", 1)[-1] if ":" in image_tag else ""
+    if not image_version:
+        for env_entry in cfg.get("Env") or []:
+            if isinstance(env_entry, str) and env_entry.startswith("APP_VERSION="):
+                image_version = env_entry.split("=", 1)[1].strip()
+                break
+    image_version = image_version or "v1"
+
     return {
         "state": status_str,
         "running": running,
         "restart_count": restart_count,
         "oom_killed": oom_killed,
         "network_connected": network_connected,
+        "image_version": image_version,
         **res,
         **probe,
         **logs_info,

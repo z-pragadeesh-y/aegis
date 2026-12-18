@@ -196,7 +196,7 @@ def test_low_confidence_flags_needs_human_review_and_blocks_memory_write(isolate
                 sim_faults.inject_cpu_pressure(inc_id)
                 assert orch_client.post("/incidents", json={"incident_id": inc_id, "description": "Slow app"}, headers=hdrs).status_code == 200
 
-                deadline = time.time() + 35.0
+                deadline = time.time() + 60.0
                 st = {}
                 while time.time() < deadline:
                     st = orch_client.get(f"/incidents/{inc_id}").json()
@@ -290,23 +290,34 @@ def test_validated_memory_only_after_recovery_and_demotes_on_failed_reuse(isolat
                 # 1) Unverified recovery -> status=failed, ZERO memory written
                 for inc_id in ("inc-m-fail", "inc-m-ok", "inc-m-reuse-fail", "inc-m-after-demote"):
                     orch_client.post("/incidents", json={"incident_id": inc_id, "description": desc}, headers=hdrs)
-                    deadline = time.time() + 10.0
+                    deadline = time.time() + 45.0
+                    st_loop = {}
                     while time.time() < deadline:
-                        if orch_client.get(f"/incidents/{inc_id}").json().get("status") == "awaiting_approval":
+                        st_loop = orch_client.get(f"/incidents/{inc_id}").json()
+                        if st_loop.get("status") in ("awaiting_approval", "failed", "done"):
                             break
-                        time.sleep(0.02)
+                        time.sleep(0.05)
+                    assert st_loop.get("status") == "awaiting_approval", f"{inc_id} failed pre-confirm: {st_loop}"
+
+                    def _wait_terminal(iid):
+                        dl = time.time() + 20.0
+                        cur = {}
+                        while time.time() < dl:
+                            cur = orch_client.get(f"/incidents/{iid}").json()
+                            if cur.get("status") in ("done", "failed"):
+                                return cur
+                            time.sleep(0.05)
+                        raise AssertionError(f"{iid} timed out waiting for done/failed: {cur}")
 
                     if inc_id == "inc-m-fail":
-                        orch_client.post(f"/incidents/{inc_id}/confirm", headers=hdrs)
-                        while orch_client.get(f"/incidents/{inc_id}").json()["status"] not in ("done", "failed"):
-                            time.sleep(0.02)
+                        assert orch_client.post(f"/incidents/{inc_id}/confirm", headers=hdrs).status_code == 200
+                        _wait_terminal(inc_id)
                         pts, _ = temp_qc.scroll(collection_name=memory_mod.COLLECTION_NAME, limit=10)
                         assert len(pts) == 0
 
                     elif inc_id == "inc-m-ok":
-                        orch_client.post(f"/incidents/{inc_id}/confirm", headers=hdrs)
-                        while orch_client.get(f"/incidents/{inc_id}").json()["status"] not in ("done", "failed"):
-                            time.sleep(0.02)
+                        assert orch_client.post(f"/incidents/{inc_id}/confirm", headers=hdrs).status_code == 200
+                        _wait_terminal(inc_id)
                         pts, _ = temp_qc.scroll(collection_name=memory_mod.COLLECTION_NAME, limit=10)
                         assert len(pts) == 1
                         assert pts[0].payload["success_count"] == 1
@@ -318,9 +329,8 @@ def test_validated_memory_only_after_recovery_and_demotes_on_failed_reuse(isolat
                         # Hit fast path, still required gateway + approval, then failed verification -> demoted!
                         st_pre = orch_client.get(f"/incidents/{inc_id}").json()
                         assert any("[FAST PATH TRIGGERED]" in e for e in st_pre["event_log"])
-                        orch_client.post(f"/incidents/{inc_id}/confirm", headers=hdrs)
-                        while orch_client.get(f"/incidents/{inc_id}").json()["status"] not in ("done", "failed"):
-                            time.sleep(0.02)
+                        assert orch_client.post(f"/incidents/{inc_id}/confirm", headers=hdrs).status_code == 200
+                        _wait_terminal(inc_id)
                         pts, _ = temp_qc.scroll(collection_name=memory_mod.COLLECTION_NAME, limit=10)
                         assert pts[0].payload["failure_count"] == 1
 

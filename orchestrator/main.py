@@ -17,6 +17,7 @@ from target import get_target
 from agents.llm import get_last_model_used
 from agents.detective import analyze_incident, DetectiveDiagnosis
 from agents.remediator import propose_remediation, submit_to_policy_gateway, RemediatorAction
+from agents.sanitize import sanitize_log_lines
 from sandbox.executor import execute_action_in_sandbox
 from agents.verifier import verify_remediation, is_verifier_llm_enabled, VerifierResult
 from agents.communicator import generate_postmortem
@@ -303,7 +304,13 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
     log_event(state, "Invoking Communicator Agent to generate postmortem")
     try:
         llm_call_counters["communicator_calls"] += 1
-        postmortem_text = generate_postmortem(state.event_log)
+        sanitized_events = sanitize_log_lines(
+            state.event_log,
+            max_lines=25,
+            max_line_len=240,
+            strip_incident_id=state.incident_id,
+        )
+        postmortem_text = generate_postmortem(sanitized_events)
         comm_model = get_last_model_used() or "unknown"
         state.postmortem = postmortem_text
         log_event(state, f"Communicator postmortem generated (model={comm_model}): {postmortem_text[:60]}...")
@@ -444,7 +451,8 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
             llm_call_counters["remediator_calls"] += 1
             action: RemediatorAction = propose_remediation(
                 diagnosis_dict=state.diagnosis,
-                desired_action_type=desired_action_type
+                desired_action_type=desired_action_type,
+                snapshot=state.metrics,
             )
             rem_model = get_last_model_used() or "unknown"
             state.proposed_action = action.model_dump()

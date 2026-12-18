@@ -30,7 +30,35 @@ REMEDIATION_ACTIONS = (
 IRREVERSIBLE_ACTIONS = {"restart_service", "restart_instance", "replace_instance"}
 
 
-def validate_action_request(action_type: str, target: str) -> None:
+def validate_action_params(action_type: str, params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if params is None:
+        return {}
+    if not isinstance(params, dict):
+        raise ValueError("params must be a dictionary")
+    if action_type == "trigger_circuit_breaker":
+        bad = set(params.keys()) - {"enabled"}
+        if bad:
+            raise ValueError(f"Unsupported params for trigger_circuit_breaker: {sorted(bad)}")
+        if "enabled" in params and not isinstance(params["enabled"], bool):
+            raise ValueError("trigger_circuit_breaker param 'enabled' must be a bool")
+        return dict(params)
+    if action_type == "throttle_process":
+        bad = set(params.keys()) - {"cpus"}
+        if bad:
+            raise ValueError(f"Unsupported params for throttle_process: {sorted(bad)}")
+        if "cpus" in params:
+            val = params["cpus"]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError("throttle_process param 'cpus' must be numeric")
+            if not (0.05 <= float(val) <= 0.50):
+                raise ValueError("throttle_process param 'cpus' must be between 0.05 and 0.50")
+        return dict(params)
+    if params:
+        raise ValueError(f"Action '{action_type}' does not accept params: {sorted(params.keys())}")
+    return {}
+
+
+def validate_action_request(action_type: str, target: str, params: Optional[Dict[str, Any]] = None) -> None:
     if target not in ALLOWED_ACTION_TARGETS:
         raise ValueError(
             f"Target '{target}' rejected: must be one of {ALLOWED_ACTION_TARGETS} (loadgen/unknown forbidden)"
@@ -39,6 +67,7 @@ def validate_action_request(action_type: str, target: str) -> None:
         raise ValueError(
             f"Action '{action_type}' rejected by executor: must be one of {REMEDIATION_ACTIONS}"
         )
+    validate_action_params(action_type, params)
 
 
 def _get_verified_lab_container(client, target: str):
@@ -87,8 +116,8 @@ def execute_lab_action(
     params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute one validated remediation action host-side on a labelled lab container."""
-    validate_action_request(action_type, target)
-    opts = dict(params or {})
+    validate_action_request(action_type, target, params)
+    opts = validate_action_params(action_type, params)
 
     client = get_docker_client()
     try:

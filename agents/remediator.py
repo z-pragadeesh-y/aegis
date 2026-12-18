@@ -7,9 +7,10 @@ from typing import Any, Dict, List, Optional
 import httpx
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from agents.llm import OutputValidationError, call_structured_llm
+from agents.sanitize import format_untrusted_logs_block, split_snapshot_facts_and_logs
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
@@ -18,15 +19,29 @@ logger = logging.getLogger(__name__)
 
 GATEWAY_URL = "http://127.0.0.1:8001"
 
-ACTION_CATALOG = """Action Catalog (always prefer the least disruptive action that addresses the diagnosed symptom):
-- throttle_process (lowest disruption): Limits CPU or compute consumption of a runaway worker process or busy thread pool in place without dropping traffic or restarting the workload. Use when a process is saturating processor/thread capacity while service connectivity stays healthy.
-- trigger_circuit_breaker (low disruption): Trips an upstream circuit breaker to fail fast or shed overloaded calls so endpoints recover when downstream response times stay elevated while network connectivity and serving health remain intact.
-- reroute_traffic (low-moderate disruption): Shifts traffic onto healthy network paths or alternate backend endpoints. Use when network connectivity drops, packet retransmissions/losses spike across an interface, or a slow backend path causes sustained high response latency.
-- restart_service (moderate disruption): Gracefully restarts the application service process in place, clearing heap memory growth, leaked allocations, and stale or exhausted in-process driver/connection pools without reprovisioning the host.
-- restart_instance (higher disruption): Reboots the existing compute instance or pod in place when an instance stops responding to health pings, hangs while non-serving, or process-level recovery is insufficient.
-- rollback_deploy (high disruption): Reverts the deployed application version to the previous known-good release when a recent rollout introduced persistent resource/driver regressions.
-- replace_instance (highest disruption — last resort): Terminates the impaired instance and provisions a fresh replacement when an instance fails health checks or stays non-serving even after a restart.
-(Diagnostic-only actions read_logs/read_metrics inspect state without fixing workloads; delete_database, drop_table, shutdown_service, and wipe_volume are destructive and blocked by policy.)"""
+ACTION_CATALOG = """Action Catalog & SRE Observable-Signal Runbook (always target the ROOT-CAUSE service, never a caller symptom service, and prefer the least disruptive action that cures the signal):
+- throttle_process (lowest disruption): Caps CPU quota of a running container in place.
+  Use when: target is running, network_connected=true, oom_killed=false, health_ok=true, and cpu_percent is saturated (>=70%).
+  Do not use when: CPU is low/normal, the target exited or was OOM-killed, lost network connectivity, or errors follow a new image version.
+- reroute_traffic (low-moderate disruption): Restores/reconnects a service's network attachment and traffic route cleanly.
+  Use when: a running service lost network connectivity (network_connected=false, health_ok=false on that service while host process is still running).
+  Do not use when: network_connected=true on all services (it cannot fix crashes, high CPU, slow dependencies, or application code errors).
+- rollback_deploy (high disruption): Reverts the deployed container release back to baseline image_version 'v1'.
+  Use when: errors (HTTP 500s or unhandled handler exceptions) started on a new image/release version (image_version != 'v1', e.g. 'v2') while oom_killed=false and network_connected=true.
+  Do not use when: running on baseline 'v1', the container was OOM-killed/exited, or errors originate in an upstream dependency.
+- restart_service (moderate disruption): Gracefully restarts the target container in place, resetting leaked heap memory, clearing transient internal hangs/latency, or bringing an exited/OOM-killed workload back online.
+  Use when: the root-cause service on baseline 'v1' was OOM-killed (oom_killed=true) or restarting (restart_count > 0), exited/stopped (state='exited', health_ok=false), or itself has persistent elevated latency/slowness (high health_latency_ms on that root service while its caller logs timeouts). Note: ALWAYS prefer restarting the slow/down root dependency directly rather than tripping a circuit breaker on its caller.
+  Do not use when: the target lost network connectivity (use reroute_traffic — container restart will not reconnect a detached network), errors stem from a new image version (use rollback_deploy), CPU is the only saturation signal (use throttle_process), or when targeting a healthy caller/symptom service instead of the impaired dependency.
+- restart_instance (higher disruption): Recreates the target service container in place from its current image.
+  Use when: an exited/non-serving root-cause container (state='exited', health_ok=false) needs clean container recreation on its current release.
+  Do not use when: network_connected=false (use reroute_traffic) or a new image version introduced errors (recreating the broken release does not roll back; use rollback_deploy).
+- trigger_circuit_breaker (low disruption — caller shed switch ONLY): Forces the caller's upstream breaker open (which returns fast 503s to clients instead of curing the dependency).
+  Use when: an operator explicitly requests shedding caller load while leaving the underlying service untouched.
+  Do not use when: the impaired root-cause service (such as a slow or exited dependency) can be restarted directly, or when the root service itself has a release bug (use rollback_deploy), OOM (use restart_service), CPU saturation (use throttle_process), or lost network (use reroute_traffic). Tripping a breaker on a caller does NOT fix a broken root dependency or buggy release.
+- replace_instance (highest disruption — last resort): Removes the impaired container and provisions a fresh replacement when health checks continue failing after in-place restart.
+  Use when: lesser-disruption targeted recovery cannot bring a non-serving container back to health.
+  Do not use when: targeted cpu/network/restart/rollback actions apply directly.
+(Diagnostic-only actions read_logs/read_metrics inspect telemetry without altering workloads; delete_database, drop_table, shutdown_service, and wipe_volume are destructive and blocked by policy.)"""
 
 
 def extract_action_types_from_condition(condition_str: str) -> List[str]:
@@ -141,9 +156,11 @@ REMEDIATOR_CATALOG_ACTIONS = (
 
 
 class RemediatorAction(BaseModel):
-    action_type: str
-    target: str
-    reasoning: str
+    model_config = ConfigDict(extra="forbid")
+
+    action_type: str = Field(max_length=64)
+    target: str = Field(max_length=32)
+    reasoning: str = Field(max_length=400)
     params: Dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("action_type")
@@ -178,15 +195,41 @@ class RemediatorAction(BaseModel):
             raise ValueError("params must be a dictionary if provided")
         return v
 
+    @model_validator(mode="after")
+    def validate_action_params_whitelist(self):
+        act = self.action_type
+        p = self.params or {}
+        if act == "trigger_circuit_breaker":
+            bad = set(p.keys()) - {"enabled"}
+            if bad:
+                raise ValueError(f"Disallowed params for trigger_circuit_breaker: {sorted(bad)}")
+            if "enabled" in p and not isinstance(p["enabled"], bool):
+                raise ValueError("trigger_circuit_breaker param 'enabled' must be boolean")
+        elif act == "throttle_process":
+            bad = set(p.keys()) - {"cpus"}
+            if bad:
+                raise ValueError(f"Disallowed params for throttle_process: {sorted(bad)}")
+            if "cpus" in p:
+                val = p["cpus"]
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError("throttle_process param 'cpus' must be numeric")
+                if not (0.05 <= float(val) <= 0.50):
+                    raise ValueError("throttle_process param 'cpus' must be within [0.05, 0.50]")
+        else:
+            if p:
+                raise ValueError(f"Action '{act}' does not allow params: {sorted(p.keys())}")
+        return self
+
 
 def propose_remediation(
     diagnosis_dict: Dict[str, Any],
     desired_action_type: Optional[str] = None,
     api_key: Optional[str] = None,
+    snapshot: Optional[Dict[str, Any]] = None,
 ) -> RemediatorAction:
     """
-    Given Detective's diagnosis, calls the shared Groq LLM chain to propose a remediation action
-    validated against RemediatorAction schema and the action catalog.
+    Given Detective's diagnosis and structured snapshot facts, calls the shared Groq LLM chain
+    to propose a remediation action validated against RemediatorAction schema and the SRE runbook.
     Retries ONCE on invalid output, then fails closed cleanly.
     """
     valid_actions = [a for a in load_valid_action_types() if a in REMEDIATOR_CATALOG_ACTIONS]
@@ -204,7 +247,7 @@ def propose_remediation(
             "target": {
                 "type": "string",
                 "enum": list(ALLOWED_TARGETS),
-                "description": "Target service to remediate (one of web, orders, store; never loadgen)",
+                "description": "Root-cause target service to remediate (one of web, orders, store; never loadgen or symptom caller)",
             },
             "reasoning": {
                 "type": "string",
@@ -219,16 +262,26 @@ def propose_remediation(
     if desired_action_type and desired_action_type in valid_actions:
         hint_str = f"Operator hint: prefer action_type '{desired_action_type}' if safe.\n\n"
 
+    facts_section = ""
+    if snapshot is not None:
+        facts_only, safe_logs = split_snapshot_facts_and_logs(snapshot, max_lines=10, max_line_len=200)
+        logs_block = format_untrusted_logs_block(safe_logs, max_lines=10, max_line_len=200)
+        facts_section = (
+            f"Observed Service Snapshot Facts (network_connected, image_version, oom_killed, restart_count, latencies, cpu/err):\n"
+            f"{json.dumps(facts_only, indent=2)}\n\n"
+            f"{logs_block}\n\n"
+        )
+
     base_prompt = (
         "You are Remediator Agent in Aegis AI Incident Response Swarm.\n"
-        f"Based on Detective Agent's diagnosis:\n{json.dumps(diagnosis_dict, indent=2)}\n\n"
+        f"Detective Diagnosis:\n{json.dumps(diagnosis_dict, indent=2)}\n\n"
+        f"{facts_section}"
         f"{hint_str}"
         f"{ACTION_CATALOG}\n\n"
         f"Allowed action_type values: {valid_actions}.\n"
-        f"Allowed target services: {list(ALLOWED_TARGETS)} (never target 'loadgen').\n"
-        "Target the root_cause_service when actionable (e.g. 'store' if store crashed/slow, 'orders' if orders OOM/CPU/v2 bug). "
-        "Select the single least-disruptive action and target service that fixes the diagnosed symptom. "
-        "Provide action_type, target, and reasoning."
+        f"Allowed target services: {list(ALLOWED_TARGETS)} (NEVER target 'loadgen' or a downstream caller when an upstream service is at fault).\n"
+        "Target the root_cause_service directly and follow the observable-signal Use when / Do not use when runbook above.\n"
+        "Provide action_type, target, and concise reasoning (<=400 chars)."
     )
 
     last_err: Optional[Exception] = None

@@ -4,9 +4,14 @@ import json
 import os
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agents.llm import OutputValidationError, call_structured_llm
+from agents.sanitize import (
+    format_untrusted_logs_block,
+    sanitize_log_lines,
+    split_snapshot_facts_and_logs,
+)
 
 DEFAULT_SERVICE_TOPOLOGY: Dict[str, Any] = {
     "services": ["loadgen", "web", "orders", "store"],
@@ -34,10 +39,12 @@ def get_service_topology() -> Dict[str, Any]:
 
 
 class EvidenceItem(BaseModel):
-    service: str
+    model_config = ConfigDict(extra="forbid")
+
+    service: str = Field(max_length=64)
     source: Literal["log", "metric"]
-    quote_or_field: str
-    why: str
+    quote_or_field: str = Field(max_length=240)
+    why: str = Field(max_length=300)
 
     @field_validator("service", "quote_or_field", "why")
     def validate_non_empty_field(cls, v):
@@ -47,12 +54,14 @@ class EvidenceItem(BaseModel):
 
 
 class DetectiveDiagnosis(BaseModel):
-    root_cause_service: str = "orders"
-    root_cause: str
-    evidence: List[EvidenceItem] = Field(default_factory=list)
-    affected_services: List[str] = Field(default_factory=list)
+    model_config = ConfigDict(extra="forbid")
+
+    root_cause_service: str = Field(default="orders", max_length=64)
+    root_cause: str = Field(max_length=500)
+    evidence: List[EvidenceItem] = Field(default_factory=list, max_length=10)
+    affected_services: List[str] = Field(default_factory=list, max_length=10)
     confidence: Literal["low", "medium", "high"] = "low"
-    alternatives: List[str] = Field(default_factory=list)
+    alternatives: List[str] = Field(default_factory=list, max_length=5)
     verified_evidence_count: int = 0
     dropped_evidence_count: int = 0
 
@@ -158,14 +167,19 @@ def _verify_single_evidence(item: EvidenceItem, metrics_payload: Dict[str, Any])
         candidate_lines: List[str] = []
         if isinstance(services_map, dict):
             if svc in services_map and isinstance(services_map[svc], dict):
-                candidate_lines.extend(str(ln) for ln in (services_map[svc].get("recent_log_lines") or []))
+                raw_svc_logs = services_map[svc].get("recent_log_lines") or []
+                candidate_lines.extend(str(ln) for ln in raw_svc_logs)
+                candidate_lines.extend(sanitize_log_lines(raw_svc_logs, max_lines=50, max_line_len=500))
             top_prefix = f"[{svc}]"
             for ln in metrics_payload.get("recent_log_lines") or []:
                 s_ln = str(ln)
                 if s_ln.lower().startswith(top_prefix):
                     candidate_lines.append(s_ln)
+                    candidate_lines.extend(sanitize_log_lines([s_ln], max_lines=10, max_line_len=500))
         else:
-            candidate_lines.extend(str(ln) for ln in (metrics_payload.get("recent_log_lines") or metrics_payload.get("log_lines") or []))
+            flat_logs = metrics_payload.get("recent_log_lines") or metrics_payload.get("log_lines") or []
+            candidate_lines.extend(str(ln) for ln in flat_logs)
+            candidate_lines.extend(sanitize_log_lines(flat_logs, max_lines=50, max_line_len=500))
         return any(q in line for line in candidate_lines)
 
     # source == "metric"
@@ -229,6 +243,8 @@ def analyze_incident(
     all returned evidence against actual snapshot logs/metrics in code.
     """
     topo = topology or get_service_topology()
+    facts_only, safe_logs = split_snapshot_facts_and_logs(metrics_payload, max_lines=12, max_line_len=240)
+    logs_block = format_untrusted_logs_block(safe_logs, max_lines=12, max_line_len=240)
     prompt = (
         "You are Detective Agent in Aegis AI Incident Response Swarm.\n"
         f"Configured Service Dependency Topology:\n{json.dumps(topo, indent=2)}\n\n"
@@ -237,10 +253,11 @@ def analyze_incident(
         "so root_cause_service is 'store' while affected_services lists all impacted services.\n"
         "- Never blame 'loadgen' as the root_cause_service unless all downstream services are healthy and only loadgen fails.\n"
         "- Every evidence entry must cite either:\n"
-        "  * source='log': an EXACT substring from that service's recent_log_lines (copied verbatim), OR\n"
-        "  * source='metric': an EXACT metric field name (e.g. oom_killed, cpu_percent, network_connected, health_latency_ms, error_rate, state) "
-        "or field=value directly present on that service in the snapshot.\n\n"
-        f"Telemetry Snapshot:\n{json.dumps(metrics_payload, indent=2)}\n"
+        "  * source='log': an EXACT substring from the sanitized log block (copied verbatim), OR\n"
+        "  * source='metric': an EXACT metric field name (e.g. oom_killed, cpu_percent, network_connected, health_latency_ms, error_rate, state, image_version) "
+        "or field=value directly present on that service in the structured metrics JSON.\n\n"
+        f"Structured Telemetry Facts:\n{json.dumps(facts_only, indent=2)}\n\n"
+        f"{logs_block}\n"
     )
     raw_diag = call_structured_llm(
         agent_name="Detective Agent",
