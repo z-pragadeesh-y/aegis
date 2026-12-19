@@ -61,6 +61,7 @@ cd aegis
 python -m venv venv
 .\venv\Scripts\activate
 pip install -r requirements.txt
+# Optional for running test suites: pip install -r requirements-dev.txt
 
 copy .env.example .env
 # Edit .env and set GROQ_API_KEY and AEGIS_APPROVAL_KEY
@@ -71,13 +72,17 @@ cd ..
 ```
 
 ### Start Services
+Launch Qdrant (`docker compose up -d`, optional — falls back to embedded disk) and the services in separate terminals so Vite explicitly binds IPv4 `127.0.0.1` on Windows:
 ```powershell
-# Launches Qdrant (via docker compose if available), Policy Gateway (8001),
-# Orchestrator (8002), Target Simulator (8003 if AEGIS_TARGET=sim), and Dashboard (5173)
-python scripts/start_all.py
+uvicorn policy_gateway.main:app --host 127.0.0.1 --port 8001
+uvicorn orchestrator.main:app --host 127.0.0.1 --port 8002
+# Optional (only when AEGIS_TARGET=sim):
+# uvicorn target_system.api:app --host 127.0.0.1 --port 8003
+cd dashboard && npm run dev -- --host 127.0.0.1
 ```
+*(Note: `python scripts/start_all.py` launches all services together, but on Windows its `npm run dev` call binds Vite to IPv6 `localhost` while health-checking `127.0.0.1:5173` and times out unless Vite binds `127.0.0.1`.)*
 
-Open `http://127.0.0.1:5173`, enter your `AEGIS_APPROVAL_KEY` in the header password field, and inspect live incidents and `/audit-log` entries.
+Open `http://127.0.0.1:5173` (or `http://localhost:5173`), enter your `AEGIS_APPROVAL_KEY` in the header password field, and inspect live incidents and `/audit-log` entries.
 
 ---
 
@@ -85,7 +90,8 @@ Open `http://127.0.0.1:5173`, enter your `AEGIS_APPROVAL_KEY` in the header pass
 
 ```powershell
 # Requires Orchestrator (:8002) and Policy Gateway (:8001) running with AEGIS_TARGET=docker and Docker Engine up
-python scripts/run_demo.py --fault memory_leak
+# Use -X utf8 on Windows consoles so Unicode postmortem characters render without cp1252 encoding errors
+python -X utf8 scripts/run_demo.py --fault memory_leak
 ```
 
 1. Resets the 4-container lab (`web -> orders -> store` + `loadgen`) and injects a real fault (`memory_leak`, `cpu_burn`, `slow_dependency`, `dependency_crash`, `network_partition`, or `bad_deploy`).
