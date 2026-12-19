@@ -60,7 +60,9 @@ def _poll_until(orch_client, inc_id, hdrs, target_statuses, timeout=15.0):
 
 def test_restart_recovery_confirmable_and_replay_rejected(isolated_env, monkeypatch):
     test_key = "aegis-b10-restart-key"
+    svc_key = "aegis-b10-restart-svc-key"
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", test_key)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", svc_key)
     monkeypatch.setenv("AEGIS_TARGET", "sim")
     monkeypatch.setenv("AEGIS_SANDBOX_MODE", "host")
     hdrs = {"X-Aegis-Key": test_key}
@@ -136,6 +138,8 @@ def test_restart_recovery_confirmable_and_replay_rejected(isolated_env, monkeypa
             st_done = _poll_until(orch_c2, inc_id, hdrs, ("done", "failed"))
             assert st_done["status"] == "done"
             assert len(exec_calls) == 1
+            used_app = orch_store.get_approval_record(inc_id)
+            assert used_app is not None and used_app["status"] == "used" and used_app["token"] == ""
 
             # Concurrent/repeat confirm rejected 409
             assert orch_c2.post(f"/incidents/{inc_id}/confirm", headers=hdrs).status_code == 409
@@ -153,7 +157,9 @@ def test_restart_recovery_confirmable_and_replay_rejected(isolated_env, monkeypa
 
 def test_approval_expiry_transitions_incident_and_blocks_confirm(isolated_env, monkeypatch):
     test_key = "aegis-b10-expiry-key"
+    svc_key = "aegis-b10-expiry-svc-key"
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", test_key)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", svc_key)
     monkeypatch.setenv("AEGIS_TARGET", "sim")
     monkeypatch.setattr(gw_main, "APPROVAL_TOKEN_TTL_SECONDS", 0.15)
     hdrs = {"X-Aegis-Key": test_key}
@@ -186,7 +192,9 @@ def test_approval_expiry_transitions_incident_and_blocks_confirm(isolated_env, m
     with TestClient(gw_main.app) as gw_c2, TestClient(orch_main.app) as orch_c2:
         st_exp = orch_c2.get(f"/incidents/{inc_id}", headers=hdrs).json()
         assert st_exp["status"] == "expired"
-        assert orch_store.get_approval_record(inc_id)["status"] == "expired"
+        exp_app = orch_store.get_approval_record(inc_id)
+        assert exp_app["status"] == "expired"
+        assert exp_app["token"] == ""
 
         r_conf = orch_c2.post(f"/incidents/{inc_id}/confirm", headers=hdrs)
         assert r_conf.status_code == 409
@@ -239,8 +247,11 @@ def test_interrupted_incident_recovery_and_idempotency(isolated_env, monkeypatch
 
 def test_audit_hash_chain_migration_verify_and_tamper_detection(isolated_env, monkeypatch):
     test_key = "aegis-b10-audit-key"
+    svc_key = "aegis-b10-audit-svc-key"
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", test_key)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", svc_key)
     hdrs = {"X-Aegis-Key": test_key}
+    svc_hdrs = {"X-Aegis-Key": svc_key}
     gw_db = isolated_env["db_path"]
 
     # Create a legacy audit_log table (pre-Batch 10, no prev_hash / row_hash columns)
@@ -271,7 +282,7 @@ def test_audit_hash_chain_migration_verify_and_tamper_detection(isolated_env, mo
     conn.close()
 
     with TestClient(gw_main.app) as gw_c:
-        ev = gw_c.post("/evaluate", json={"action_type": "restart_service", "payload": {"target": "orders"}})
+        ev = gw_c.post("/evaluate", json={"action_type": "restart_service", "payload": {"target": "orders"}}, headers=svc_hdrs)
         assert ev.status_code == 200
         tok = ev.json()["token"]
         cf = gw_c.post(f"/confirm/{tok}", headers=hdrs)

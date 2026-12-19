@@ -31,10 +31,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-def require_aegis_key(
+def require_service_key(
     x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
 ) -> str:
-    expected = os.getenv("AEGIS_APPROVAL_KEY")
+    expected = os.getenv("AEGIS_SERVICE_KEY")
     if not expected or x_aegis_key is None:
         raise HTTPException(status_code=401, detail="Unauthorized")
     if not hmac.compare_digest(x_aegis_key.encode("utf-8"), expected.encode("utf-8")):
@@ -53,7 +53,7 @@ FAULT_HANDLERS = {
 def trigger_fault(
     fault_type: str,
     incident_id: str = Query("default"),
-    _: str = Depends(require_aegis_key),
+    _: str = Depends(require_service_key),
 ) -> Dict[str, Any]:
     if fault_type not in FAULT_HANDLERS:
         raise HTTPException(
@@ -72,7 +72,7 @@ def trigger_fault(
 @app.post("/reset")
 def reset_incident(
     incident_id: str = Query("default"),
-    _: str = Depends(require_aegis_key),
+    _: str = Depends(require_service_key),
 ) -> Dict[str, Any]:
     new_state = reset_to_healthy(incident_id)
     return {
@@ -82,7 +82,7 @@ def reset_incident(
     }
 
 @app.get("/metrics/{incident_id}")
-def get_metrics(incident_id: str) -> Dict[str, Any]:
+def get_metrics(incident_id: str, _: str = Depends(require_service_key)) -> Dict[str, Any]:
     metrics = get_current_metrics(incident_id)
     return metrics
 

@@ -132,7 +132,9 @@ def test_detective_evidence_drops_fabricated_and_low_confidence_root_vs_symptom(
 
 def test_low_confidence_flags_needs_human_review_and_blocks_memory_write(isolated_env, monkeypatch):
     test_key = "aegis-batch8-lowconf-key"
+    svc_key = "aegis-batch8-lowconf-svc-key"
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", test_key)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", svc_key)
     monkeypatch.setenv("GROQ_API_KEY", "mock-key")
     monkeypatch.setenv("AEGIS_TARGET", "sim")
     monkeypatch.setenv("AEGIS_SANDBOX_MODE", "host")
@@ -224,7 +226,9 @@ def test_low_confidence_flags_needs_human_review_and_blocks_memory_write(isolate
 
 def test_validated_memory_only_after_recovery_and_demotes_on_failed_reuse(isolated_env, monkeypatch):
     test_key = "aegis-batch8-memdemote-key"
+    svc_key = "aegis-batch8-memdemote-svc-key"
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", test_key)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", svc_key)
     monkeypatch.setenv("AEGIS_TARGET", "docker")
 
     qdir = isolated_env["tmp_path"] / "b8_mem_qdrant"

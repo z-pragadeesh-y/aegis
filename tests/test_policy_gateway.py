@@ -9,11 +9,14 @@ from policy_gateway.expression_evaluator import ExpressionSecurityError, evaluat
 import policy_gateway.main as gw_main
 
 TEST_KEY = "test-policy-gateway-key"
+TEST_SERVICE_KEY = "test-policy-service-key"
+SVC_HDRS = {"X-Aegis-Key": TEST_SERVICE_KEY}
 
 
 @pytest.fixture
 def gw_client(isolated_env, monkeypatch):
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", TEST_KEY)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", TEST_SERVICE_KEY)
     with TestClient(gw_main.app) as client:
         yield client
 
@@ -22,6 +25,7 @@ def test_read_logs_auto_approved(gw_client):
     resp = gw_client.post(
         "/evaluate",
         json={"action_type": "read_logs", "payload": {"target": "auth-service"}},
+        headers=SVC_HDRS,
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -33,6 +37,7 @@ def test_restart_service_needs_approval_and_confirm_approves(gw_client):
     resp = gw_client.post(
         "/evaluate",
         json={"action_type": "restart_service", "payload": {"target": "orders", "service": "payment"}},
+        headers=SVC_HDRS,
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -51,6 +56,7 @@ def test_delete_database_denied(gw_client):
     resp = gw_client.post(
         "/evaluate",
         json={"action_type": "delete_database", "payload": {"db": "production"}},
+        headers=SVC_HDRS,
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -62,6 +68,7 @@ def test_unknown_action_fail_closed_deny(gw_client):
     resp = gw_client.post(
         "/evaluate",
         json={"action_type": "launch_nuke", "payload": {}},
+        headers=SVC_HDRS,
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -74,6 +81,7 @@ def test_throttle_process_token_expires_after_ttl(gw_client, monkeypatch):
     resp = gw_client.post(
         "/evaluate",
         json={"action_type": "throttle_process", "payload": {"target": "orders", "pid": 1234}},
+        headers=SVC_HDRS,
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -93,6 +101,7 @@ def test_replace_instance_needs_approval_and_confirms(gw_client):
     resp = gw_client.post(
         "/evaluate",
         json={"action_type": "replace_instance", "payload": {"target": "store", "instance_id": "inst-123"}},
+        headers=SVC_HDRS,
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -112,6 +121,7 @@ def test_rollback_deploy_needs_approval_and_confirms(gw_client):
     resp = gw_client.post(
         "/evaluate",
         json={"action_type": "rollback_deploy", "payload": {"target": "orders", "target_app": "checkout-api"}},
+        headers=SVC_HDRS,
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -139,6 +149,7 @@ def test_unknown_and_loadgen_targets_denied_by_gateway(gw_client):
         resp = gw_client.post(
             "/evaluate",
             json={"action_type": "restart_service", "payload": {"target": bad_target}},
+            headers=SVC_HDRS,
         )
         assert resp.status_code == 200
         data = resp.json()

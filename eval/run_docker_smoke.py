@@ -64,9 +64,10 @@ def main() -> int:
         qclient = QdrantClient(path=qdrant_dir)
         memory_mod.ensure_collection_exists(qclient)
 
-        orig_env = {k: os.environ.get(k) for k in ("SQLITE_DB_PATH", "AEGIS_APPROVAL_KEY", "AEGIS_TARGET", "AEGIS_STABILITY_SECONDS", "AEGIS_VERIFIER_LLM")}
+        orig_env = {k: os.environ.get(k) for k in ("SQLITE_DB_PATH", "AEGIS_APPROVAL_KEY", "AEGIS_SERVICE_KEY", "AEGIS_TARGET", "AEGIS_STABILITY_SECONDS", "AEGIS_VERIFIER_LLM")}
         os.environ["SQLITE_DB_PATH"] = temp_db
         os.environ["AEGIS_APPROVAL_KEY"] = smoke_key
+        os.environ["AEGIS_SERVICE_KEY"] = smoke_key + "-svc"
         os.environ["AEGIS_TARGET"] = "docker"
         os.environ["AEGIS_STABILITY_SECONDS"] = "4"
         os.environ["AEGIS_VERIFIER_LLM"] = "0"

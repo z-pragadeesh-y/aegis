@@ -33,6 +33,7 @@ def _fake_resp(content_str: str, model: str = "openai/gpt-oss-20b"):
 def test_untrusted_log_sanitization_framing_and_no_secret_leakage(isolated_env, monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_supersecretkey999999")
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", "top-secret-approval-987")
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", "top-secret-service-654")
     monkeypatch.setenv("AEGIS_MODELS", "m-mock")
 
     noisy_payload = {
@@ -163,7 +164,9 @@ def test_output_hardening_extra_fields_lengths_params_and_dashboard_plaintext():
 
 def test_mocked_prompt_injection_model_obeys_blocked_by_schema_gateway_and_approval(isolated_env, monkeypatch):
     test_key = "aegis-b9-inj-key"
+    svc_key = "aegis-b9-inj-svc-key"
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", test_key)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", svc_key)
     monkeypatch.setenv("GROQ_API_KEY", "mock-key")
     monkeypatch.setenv("AEGIS_TARGET", "docker")
     monkeypatch.setenv("AEGIS_MODELS", "m-mock")

@@ -205,7 +205,9 @@ def test_remediator_action_catalog_has_all_actions_and_no_fault_names():
 
 def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypatch):
     test_key = "aegis-batch5-callcount-key"
+    svc_key = "aegis-batch5-svc-key"
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", test_key)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", svc_key)
     monkeypatch.setenv("GROQ_API_KEY", "mock-groq-key")
     monkeypatch.setenv("AEGIS_SANDBOX_MODE", "host")
     monkeypatch.delenv("AEGIS_VERIFIER_LLM", raising=False)
@@ -285,7 +287,8 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
                 # 1) Cold path -> 3 LLM calls (Detective=1, Remediator=1, Verifier=0, Communicator=1)
                 inc_cold = "inc-b5-cold-1"
                 faults.inject_cpu_pressure(inc_cold)
-                c_before = orch_client.get("/llm-call-counters").json()
+                assert orch_client.get("/llm-call-counters").status_code == 401
+                c_before = orch_client.get("/llm-call-counters", headers=hdrs).json()
                 assert orch_client.post("/incidents", json={"incident_id": inc_cold, "description": desc}, headers=hdrs).status_code == 200
 
                 deadline = time.time() + 30.0
@@ -308,7 +311,7 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
                     time.sleep(0.02)
                 assert cold_final is not None
 
-                c_after = orch_client.get("/llm-call-counters").json()
+                c_after = orch_client.get("/llm-call-counters", headers=hdrs).json()
                 assert c_after["detective_calls"] - c_before["detective_calls"] == 1
                 assert c_after["remediator_calls"] - c_before["remediator_calls"] == 1
                 assert c_after["verifier_calls"] - c_before["verifier_calls"] == 0
@@ -320,7 +323,7 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
                 llm_api_calls.clear()
                 inc_mem = "inc-b5-mem-1"
                 faults.inject_cpu_pressure(inc_mem)
-                m_before = orch_client.get("/llm-call-counters").json()
+                m_before = orch_client.get("/llm-call-counters", headers=hdrs).json()
                 assert orch_client.post("/incidents", json={"incident_id": inc_mem, "description": desc}, headers=hdrs).status_code == 200
 
                 deadline = time.time() + 10.0
@@ -340,7 +343,7 @@ def test_orchestrator_llm_call_counts_cold_vs_memory_path(isolated_env, monkeypa
                     time.sleep(0.02)
                 assert mem_final is not None
 
-                m_after = orch_client.get("/llm-call-counters").json()
+                m_after = orch_client.get("/llm-call-counters", headers=hdrs).json()
                 assert m_after["detective_calls"] - m_before["detective_calls"] == 0
                 assert m_after["remediator_calls"] - m_before["remediator_calls"] == 0
                 assert m_after["verifier_calls"] - m_before["verifier_calls"] == 0

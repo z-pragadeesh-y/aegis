@@ -4,7 +4,6 @@ import './App.css'
 const ORCH_API = 'http://127.0.0.1:8002'
 const ORCH_WS = 'ws://127.0.0.1:8002'
 const GATEWAY_API = 'http://127.0.0.1:8001'
-const TARGET_SYS_API = 'http://127.0.0.1:8003'
 
 function App() {
   const [incidents, setIncidents] = useState([])
@@ -220,9 +219,9 @@ function App() {
 
     setIsSubmitting(true)
     try {
-      // 1. Inject fault into target system API (port 8003)
+      // 1. Inject fault via Orchestrator proxy (port 8002 -> target system 8003 using service key)
       try {
-        const faultRes = await fetch(`${TARGET_SYS_API}/faults/${faultType}?incident_id=${triggerId}`, {
+        const faultRes = await fetch(`${ORCH_API}/target/faults/${faultType}?incident_id=${encodeURIComponent(triggerId)}`, {
           method: 'POST',
           headers: { 'X-Aegis-Key': approvalKey }
         })

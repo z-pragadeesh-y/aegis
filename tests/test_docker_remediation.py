@@ -214,8 +214,10 @@ def test_six_faults_recovery_wrong_action_and_rollback(remediation_lab, monkeypa
 @pytest.mark.docker
 def test_orchestrator_wired_docker_target_end_to_end(remediation_lab, isolated_env, monkeypatch):
     test_key = "aegis-batch7-orch-key"
+    svc_key = "aegis-batch7-orch-svc-key"
     monkeypatch.setenv("AEGIS_TARGET", "docker")
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", test_key)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", svc_key)
     monkeypatch.setenv("AEGIS_STABILITY_SECONDS", "4")
 
     qdir = isolated_env["tmp_path"] / "b7_qdrant"

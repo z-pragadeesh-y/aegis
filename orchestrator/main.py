@@ -30,6 +30,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
 GATEWAY_URL = os.getenv("POLICY_GATEWAY_URL", "http://127.0.0.1:8001")
+TARGET_SYSTEM_URL = os.getenv("TARGET_SYSTEM_URL", "http://127.0.0.1:8003")
 
 ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
@@ -506,7 +507,11 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
     log_event(state, f"Submitting proposed action '{state.proposed_action.get('action_type')}' to Policy Gateway")
     try:
         p_action = RemediatorAction(**state.proposed_action) if isinstance(state.proposed_action, dict) else state.proposed_action
-        verdict_res = submit_to_policy_gateway(p_action, gateway_url=GATEWAY_URL)
+        verdict_res = submit_to_policy_gateway(
+            p_action,
+            gateway_url=GATEWAY_URL,
+            service_key=os.getenv("AEGIS_SERVICE_KEY", ""),
+        )
         state.policy_verdict = {k: v for k, v in verdict_res.items() if k != "token"}
         verdict = verdict_res.get("verdict")
         deciding_rule = verdict_res.get("deciding_rule")
@@ -652,18 +657,76 @@ def confirm_incident_approval(incident_id: str, aegis_key: str = Depends(require
                 thread.start()
             elif result == "expired":
                 state.status = IncidentStatus.expired
+                orch_store.purge_approval_token(incident_id, "expired")
                 log_event(state, "Approval token has expired")
             else:
                 state.status = IncidentStatus.failed
+                orch_store.purge_approval_token(incident_id, "failed")
                 log_event(state, f"Approval confirmation returned '{result}'")
         except Exception as e:
             state.status = IncidentStatus.failed
+            orch_store.purge_approval_token(incident_id, "failed")
             log_event(state, f"Policy Gateway unreachable or error: {e}")
         return state
 
 
+@app.post("/target/faults/{fault_type}")
+def proxy_inject_fault(
+    fault_type: str,
+    incident_id: str = "default",
+    _: str = Depends(require_aegis_key),
+):
+    service_key = os.getenv("AEGIS_SERVICE_KEY", "").strip()
+    if not service_key:
+        raise HTTPException(status_code=503, detail="Service authentication key not configured")
+    try:
+        resp = httpx.post(
+            f"{TARGET_SYSTEM_URL}/faults/{fault_type}",
+            params={"incident_id": incident_id},
+            headers={"X-Aegis-Key": service_key},
+            timeout=10.0,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Target system unreachable: {exc}") from exc
+    if resp.status_code >= 400:
+        detail = None
+        try:
+            detail = resp.json().get("detail")
+        except Exception:
+            detail = resp.text
+        raise HTTPException(status_code=resp.status_code, detail=detail or "Target fault injection failed")
+    return resp.json()
+
+
+@app.post("/target/reset")
+def proxy_reset_target(
+    incident_id: str = "default",
+    _: str = Depends(require_aegis_key),
+):
+    service_key = os.getenv("AEGIS_SERVICE_KEY", "").strip()
+    if not service_key:
+        raise HTTPException(status_code=503, detail="Service authentication key not configured")
+    try:
+        resp = httpx.post(
+            f"{TARGET_SYSTEM_URL}/reset",
+            params={"incident_id": incident_id},
+            headers={"X-Aegis-Key": service_key},
+            timeout=10.0,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Target system unreachable: {exc}") from exc
+    if resp.status_code >= 400:
+        detail = None
+        try:
+            detail = resp.json().get("detail")
+        except Exception:
+            detail = resp.text
+        raise HTTPException(status_code=resp.status_code, detail=detail or "Target reset failed")
+    return resp.json()
+
+
 @app.get("/llm-call-counters")
-def get_llm_call_counters():
+def get_llm_call_counters(_: str = Depends(require_aegis_key)):
     return llm_call_counters
 
 

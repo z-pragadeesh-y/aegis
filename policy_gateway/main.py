@@ -39,15 +39,25 @@ GENESIS_HASH = "GENESIS"
 _DB_LOCK = threading.RLock()
 
 
-def require_aegis_key(
-    x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
-) -> str:
-    expected = os.getenv("AEGIS_APPROVAL_KEY")
+def _check_header_key(x_aegis_key: Optional[str], env_var: str) -> str:
+    expected = os.getenv(env_var)
     if not expected or x_aegis_key is None:
         raise HTTPException(status_code=401, detail="Unauthorized")
     if not hmac.compare_digest(x_aegis_key.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Unauthorized")
     return x_aegis_key
+
+
+def require_aegis_key(
+    x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
+) -> str:
+    return _check_header_key(x_aegis_key, "AEGIS_APPROVAL_KEY")
+
+
+def require_service_key(
+    x_aegis_key: Optional[str] = Header(default=None, alias="X-Aegis-Key"),
+) -> str:
+    return _check_header_key(x_aegis_key, "AEGIS_SERVICE_KEY")
 
 
 def hash_token(token: str) -> str:
@@ -327,7 +337,7 @@ class ConfirmResponse(BaseModel):
 
 
 @app.post("/evaluate", response_model=EvaluateResponse)
-def evaluate_action(req: EvaluateRequest):
+def evaluate_action(req: EvaluateRequest, _: str = Depends(require_service_key)):
     context = {
         "action": {
             "type": req.action_type,

@@ -24,6 +24,7 @@ def pytest_configure(config):
         "SQLITE_DB_PATH",
         "ORCHESTRATOR_DB_PATH",
         "AEGIS_APPROVAL_KEY",
+        "AEGIS_SERVICE_KEY",
         "AEGIS_SANDBOX_MODE",
         "QDRANT_URL",
         "AEGIS_MODELS",
@@ -34,6 +35,7 @@ def pytest_configure(config):
     os.environ["SQLITE_DB_PATH"] = os.path.join(_BOOT_TMPDIR, "boot_audit.db")
     os.environ["ORCHESTRATOR_DB_PATH"] = os.path.join(_BOOT_TMPDIR, "boot_orchestrator.db")
     os.environ.pop("AEGIS_APPROVAL_KEY", None)
+    os.environ.pop("AEGIS_SERVICE_KEY", None)
     os.environ.pop("AEGIS_MODELS", None)
     os.environ.pop("AEGIS_VERIFIER_LLM", None)
     os.environ.pop("AEGIS_TARGET", None)

@@ -40,6 +40,10 @@ def main() -> int:
     if not key:
         print("ERROR: AEGIS_APPROVAL_KEY is not set in environment or .env.", file=sys.stderr)
         return 1
+    svc_key = os.getenv("AEGIS_SERVICE_KEY", "").strip()
+    if not svc_key:
+        print("ERROR: AEGIS_SERVICE_KEY is not set in environment or .env.", file=sys.stderr)
+        return 1
     if not os.getenv("GROQ_API_KEY", "").strip():
         print("WARNING: GROQ_API_KEY is unset; cold reasoning LLM calls will fail.", file=sys.stderr)
 
@@ -58,6 +62,7 @@ def main() -> int:
     procs: list[tuple[str, subprocess.Popen]] = []
     npm_exe = "npm.cmd" if os.name == "nt" else "npm"
     hdrs = {"X-Aegis-Key": key}
+    svc_hdrs = {"X-Aegis-Key": svc_key}
 
     def _shutdown(*_args) -> None:
         for name, proc in reversed(procs):
@@ -90,7 +95,7 @@ def main() -> int:
         ok &= _wait_ready("Policy Gateway", "http://127.0.0.1:8001/audit-log/verify", headers=hdrs)
         ok &= _wait_ready("Orchestrator", "http://127.0.0.1:8002/incidents", headers=hdrs)
         if target_mode == "sim":
-            ok &= _wait_ready("Target System API", "http://127.0.0.1:8003/metrics/default")
+            ok &= _wait_ready("Target System API", "http://127.0.0.1:8003/metrics/default", headers=svc_hdrs)
         ok &= _wait_ready("Dashboard", "http://127.0.0.1:5173")
 
         if _probe("http://127.0.0.1:6333/healthz"):

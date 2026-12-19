@@ -205,6 +205,27 @@ def append_event_log_db(incident_id: str, timestamp: str, entry: str, db_path: O
             conn.commit()
 
 
+_TERMINAL_STATUSES = {"done", "failed", "expired", "interrupted"}
+
+
+def purge_approval_token(incident_id: str, new_status: Optional[str] = None, db_path: Optional[str] = None) -> None:
+    """Erase raw token plaintext once an approval reaches a terminal state."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _DB_WRITE_LOCK:
+        with _connect(db_path) as conn:
+            if new_status is not None:
+                conn.execute(
+                    "UPDATE approvals SET token = '', status = ?, updated_at = ? WHERE incident_id = ?",
+                    (new_status, now_iso, incident_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE approvals SET token = '', updated_at = ? WHERE incident_id = ?",
+                    (now_iso, incident_id),
+                )
+            conn.commit()
+
+
 def save_state_with_event(
     state_dict: Dict[str, Any],
     timestamp: str,
@@ -212,6 +233,7 @@ def save_state_with_event(
     db_path: Optional[str] = None,
 ) -> None:
     """Atomically persist incident snapshot and append its event_log row in one transaction."""
+    status_val = str(state_dict["status"].value if hasattr(state_dict["status"], "value") else state_dict["status"])
     with _DB_WRITE_LOCK:
         with _connect(db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -241,7 +263,7 @@ def save_state_with_event(
                 (
                     state_dict["incident_id"],
                     state_dict["description"],
-                    str(state_dict["status"].value if hasattr(state_dict["status"], "value") else state_dict["status"]),
+                    status_val,
                     state_dict.get("desired_action_type"),
                     _dumps_opt(state_dict.get("metrics")),
                     _dumps_opt(state_dict.get("diagnosis")),
@@ -260,6 +282,11 @@ def save_state_with_event(
                 "INSERT INTO event_log (incident_id, timestamp, entry) VALUES (?, ?, ?)",
                 (state_dict["incident_id"], timestamp, entry),
             )
+            if status_val in _TERMINAL_STATUSES:
+                conn.execute(
+                    "UPDATE approvals SET token = '', status = CASE WHEN status = 'pending' THEN ? ELSE status END, updated_at = ? WHERE incident_id = ? AND token != ''",
+                    ("expired" if status_val == "expired" else "failed" if status_val in ("failed", "interrupted") else "used", timestamp, state_dict["incident_id"]),
+                )
             conn.commit()
 
 
@@ -366,7 +393,7 @@ def claim_pending_approval_and_transition(
 
             if app["status"] == "expired" or _is_expired_iso(app["expires_at"], now_dt):
                 conn.execute(
-                    "UPDATE approvals SET status = 'expired', updated_at = ? WHERE incident_id = ?",
+                    "UPDATE approvals SET status = 'expired', token = '', updated_at = ? WHERE incident_id = ?",
                     (now_iso, incident_id),
                 )
                 conn.execute(
@@ -380,8 +407,9 @@ def claim_pending_approval_and_transition(
                 conn.rollback()
                 return "no_token", None, f"Approval token already '{app['status']}'"
 
+            raw_token = app["token"]
             cur_upd = conn.execute(
-                "UPDATE approvals SET status = 'used', updated_at = ? WHERE incident_id = ? AND status = 'pending'",
+                "UPDATE approvals SET status = 'used', token = '', updated_at = ? WHERE incident_id = ? AND status = 'pending'",
                 (now_iso, incident_id),
             )
             if cur_upd.rowcount != 1:
@@ -393,7 +421,7 @@ def claim_pending_approval_and_transition(
                 (now_iso, incident_id),
             )
             conn.commit()
-            return "claimed", app["token"], None
+            return "claimed", raw_token, None
 
 
 def sync_expired_approvals(incident_id: Optional[str] = None, db_path: Optional[str] = None) -> List[str]:
@@ -419,7 +447,7 @@ def sync_expired_approvals(incident_id: Optional[str] = None, db_path: Optional[
                 if app_status == "expired" or (r["expires_at"] and _is_expired_iso(r["expires_at"], now_dt)):
                     iid = r["incident_id"]
                     conn.execute(
-                        "UPDATE approvals SET status = 'expired', updated_at = ? WHERE incident_id = ?",
+                        "UPDATE approvals SET status = 'expired', token = '', updated_at = ? WHERE incident_id = ?",
                         (now_iso, iid),
                     )
                     conn.execute(

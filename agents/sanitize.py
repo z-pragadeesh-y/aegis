@@ -28,6 +28,7 @@ _SENSITIVE_KEYS = {
     "api_key",
     "secret",
     "aegis_approval_key",
+    "aegis_service_key",
     "groq_api_key",
     "gemini_api_key",
     "ground_truth",
@@ -38,7 +39,7 @@ _SENSITIVE_KEYS = {
 
 def _runtime_secret_literals() -> List[str]:
     vals: List[str] = []
-    for env_name in ("AEGIS_APPROVAL_KEY", "GROQ_API_KEY", "GEMINI_API_KEY"):
+    for env_name in ("AEGIS_APPROVAL_KEY", "AEGIS_SERVICE_KEY", "GROQ_API_KEY", "GEMINI_API_KEY"):
         v = (os.getenv(env_name) or "").strip()
         if len(v) >= 4:
             vals.append(v)

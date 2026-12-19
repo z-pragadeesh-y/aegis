@@ -688,6 +688,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "SQLITE_DB_PATH",
             "ORCHESTRATOR_DB_PATH",
             "AEGIS_APPROVAL_KEY",
+            "AEGIS_SERVICE_KEY",
             "AEGIS_TARGET",
             "AEGIS_STABILITY_SECONDS",
             "AEGIS_VERIFIER_LLM",
@@ -697,6 +698,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     os.environ["SQLITE_DB_PATH"] = audit_db
     os.environ["ORCHESTRATOR_DB_PATH"] = orch_db
     os.environ["AEGIS_APPROVAL_KEY"] = EVAL_KEY
+    os.environ["AEGIS_SERVICE_KEY"] = EVAL_KEY + "-svc"
     os.environ["AEGIS_TARGET"] = "docker"
     os.environ["AEGIS_STABILITY_SECONDS"] = str(args.stability_seconds)
     os.environ["AEGIS_VERIFIER_LLM"] = "0"

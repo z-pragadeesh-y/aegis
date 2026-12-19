@@ -22,11 +22,13 @@ import target_system.faults as faults
 import target_system.stub_metrics as stub_metrics
 
 TEST_KEY = "aegis-batch3-safety-key-7d1e"
+TEST_SERVICE_KEY = "aegis-batch3-service-key-8e2f"
 
 
 @pytest.fixture
 def safety_clients(isolated_env, monkeypatch):
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", TEST_KEY)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", TEST_SERVICE_KEY)
     with (
         TestClient(gw_main.app) as gw_client,
         TestClient(orch_main.app) as orch_client,
@@ -161,7 +163,11 @@ def test_concurrent_confirm_atomic_and_gateway_tokens_threadsafe(safety_clients)
         assert exec_counter["count"] == 1
         assert gw_confirm_counter["count"] == 1
 
-    ev = gw_client.post("/evaluate", json={"action_type": "restart_service", "payload": {}}).json()
+    ev = gw_client.post(
+        "/evaluate",
+        json={"action_type": "restart_service", "payload": {}},
+        headers={"X-Aegis-Key": TEST_SERVICE_KEY},
+    ).json()
     gw_tok = ev["token"]
     gw_barrier = threading.Barrier(8)
     gw_outcomes = []
@@ -331,7 +337,11 @@ def test_gateway_rules_validation_and_runtime_eval_error_deny(safety_clients, mo
             {"id": "readonly-auto-approve", "condition": "action.type in ['read_logs']", "verdict": "auto-approve"},
         ],
     )
-    err_eval = gw_client.post("/evaluate", json={"action_type": "read_logs", "payload": {}}).json()
+    err_eval = gw_client.post(
+        "/evaluate",
+        json={"action_type": "read_logs", "payload": {}},
+        headers={"X-Aegis-Key": TEST_SERVICE_KEY},
+    ).json()
     assert err_eval["verdict"] == "deny"
     assert "rule-eval-error" in err_eval["deciding_rule"]
 

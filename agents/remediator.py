@@ -322,9 +322,13 @@ def propose_remediation(
     )
 
 
-def submit_to_policy_gateway(action: RemediatorAction, gateway_url: str = GATEWAY_URL) -> Dict[str, Any]:
+def submit_to_policy_gateway(
+    action: RemediatorAction,
+    gateway_url: str = GATEWAY_URL,
+    service_key: Optional[str] = None,
+) -> Dict[str, Any]:
     """
-    Submits proposed action to Policy Gateway POST /evaluate endpoint.
+    Submits proposed action to Policy Gateway POST /evaluate endpoint using AEGIS_SERVICE_KEY.
     """
     payload = {
         "action_type": action.action_type,
@@ -334,6 +338,8 @@ def submit_to_policy_gateway(action: RemediatorAction, gateway_url: str = GATEWA
             "params": action.params,
         },
     }
-    resp = httpx.post(f"{gateway_url}/evaluate", json=payload, timeout=10.0)
+    key = service_key if service_key is not None else os.getenv("AEGIS_SERVICE_KEY", "")
+    headers = {"X-Aegis-Key": key} if key else {}
+    resp = httpx.post(f"{gateway_url}/evaluate", json=payload, headers=headers, timeout=10.0)
     resp.raise_for_status()
     return resp.json()

@@ -18,6 +18,7 @@ import sandbox.executor as sandbox_exec
 import target_system.api as target_api
 
 TEST_KEY = "aegis-test-approval-secret-9f2c"
+TEST_SERVICE_KEY = "aegis-test-service-secret-3c8a"
 
 
 def _assert_no_token_leak(obj, secret_token: str, context_label: str) -> None:
@@ -62,22 +63,23 @@ def test_unset_and_empty_key_fail_closed(clients, monkeypatch):
     for env_mode, env_val in [("UNSET", None), ("EMPTY", "")]:
         if env_val is None:
             monkeypatch.delenv("AEGIS_APPROVAL_KEY", raising=False)
+            monkeypatch.delenv("AEGIS_SERVICE_KEY", raising=False)
         else:
             monkeypatch.setenv("AEGIS_APPROVAL_KEY", env_val)
+            monkeypatch.setenv("AEGIS_SERVICE_KEY", env_val)
 
-        eval_r = gw_client.post(
-            "/evaluate",
-            json={"action_type": "restart_service", "payload": {"target": "orders"}},
-        )
-        assert eval_r.status_code == 200
-        tok = eval_r.json()["token"]
-        assert tok
-
-        for hdrs in [{}, {"X-Aegis-Key": ""}, {"X-Aegis-Key": TEST_KEY}]:
-            assert gw_client.post(f"/confirm/{tok}", headers=hdrs).status_code == 401, env_mode
+        for hdrs in [{}, {"X-Aegis-Key": ""}, {"X-Aegis-Key": TEST_KEY}, {"X-Aegis-Key": TEST_SERVICE_KEY}]:
+            assert gw_client.post(
+                "/evaluate",
+                json={"action_type": "restart_service", "payload": {"target": "orders"}},
+                headers=hdrs,
+            ).status_code == 401, env_mode
+            assert gw_client.post("/confirm/nonexistent", headers=hdrs).status_code == 401, env_mode
             assert orch_client.post("/incidents/nonexistent/confirm", headers=hdrs).status_code == 401, env_mode
+            assert orch_client.get("/llm-call-counters", headers=hdrs).status_code == 401, env_mode
             assert target_client.post("/faults/memory_pressure?incident_id=unset-check", headers=hdrs).status_code == 401, env_mode
             assert target_client.post("/reset?incident_id=unset-check", headers=hdrs).status_code == 401, env_mode
+            assert target_client.get("/metrics/unset-check", headers=hdrs).status_code == 401, env_mode
 
     assert not os.path.exists(temp_state), "Rejected fault/reset calls mutated temp state file"
 
@@ -87,10 +89,12 @@ def test_missing_and_wrong_key_rejected_without_forwarding(clients, monkeypatch)
     orch_client = clients["orch"]
     target_client = clients["target"]
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", TEST_KEY)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", TEST_SERVICE_KEY)
 
     eval_r = gw_client.post(
         "/evaluate",
         json={"action_type": "rollback_deploy", "payload": {"target": "orders"}},
+        headers={"X-Aegis-Key": TEST_SERVICE_KEY},
     )
     assert eval_r.status_code == 200
     direct_tok = eval_r.json()["token"]
@@ -110,11 +114,28 @@ def test_missing_and_wrong_key_rejected_without_forwarding(clients, monkeypatch)
             {"X-Aegis-Key": ""},
             {"X-Aegis-Key": wrong_diff_len},
             {"X-Aegis-Key": wrong_same_len},
+            {"X-Aegis-Key": TEST_SERVICE_KEY},
         ]:
             assert gw_client.post(f"/confirm/{direct_tok}", headers=bad_hdrs).status_code == 401
             assert orch_client.post("/incidents/any-inc/confirm", headers=bad_hdrs).status_code == 401
-            assert target_client.post("/faults/cpu_pressure?incident_id=bad", headers=bad_hdrs).status_code == 401
-            assert target_client.post("/reset?incident_id=bad", headers=bad_hdrs).status_code == 401
+            assert orch_client.get("/llm-call-counters", headers=bad_hdrs).status_code == 401
+            assert orch_client.get("/incidents", headers=bad_hdrs).status_code == 401
+            assert gw_client.get("/audit-log", headers=bad_hdrs).status_code == 401
+
+        for bad_svc_hdrs in [
+            {},
+            {"X-Aegis-Key": ""},
+            {"X-Aegis-Key": wrong_diff_len},
+            {"X-Aegis-Key": TEST_KEY},
+        ]:
+            assert gw_client.post(
+                "/evaluate",
+                json={"action_type": "rollback_deploy", "payload": {"target": "orders"}},
+                headers=bad_svc_hdrs,
+            ).status_code == 401
+            assert target_client.post("/faults/cpu_pressure?incident_id=bad", headers=bad_svc_hdrs).status_code == 401
+            assert target_client.post("/reset?incident_id=bad", headers=bad_svc_hdrs).status_code == 401
+            assert target_client.get("/metrics/bad", headers=bad_svc_hdrs).status_code == 401
 
     assert len(forwarded) == 0
     with gw_main.get_db_connection() as conn:
@@ -127,28 +148,59 @@ def test_missing_and_wrong_key_rejected_without_forwarding(clients, monkeypatch)
 
 def test_valid_key_accepted_on_target_and_gateway(clients, monkeypatch):
     gw_client = clients["gw"]
+    orch_client = clients["orch"]
     target_client = clients["target"]
     temp_state = clients["env"]["state_path"]
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", TEST_KEY)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", TEST_SERVICE_KEY)
     valid_hdrs = {"X-Aegis-Key": TEST_KEY}
+    svc_hdrs = {"X-Aegis-Key": TEST_SERVICE_KEY}
 
     eval_r = gw_client.post(
         "/evaluate",
         json={"action_type": "rollback_deploy", "payload": {"target": "orders"}},
+        headers=svc_hdrs,
     )
     assert eval_r.status_code == 200
     tok = eval_r.json()["token"]
 
-    fault_ok = target_client.post("/faults/cpu_pressure?incident_id=auth-e2e-inc-1", headers=valid_hdrs)
+    fault_ok = target_client.post("/faults/cpu_pressure?incident_id=auth-e2e-inc-1", headers=svc_hdrs)
     assert fault_ok.status_code == 200
     assert fault_ok.json()["metrics"]["status"] == "degraded"
     assert os.path.exists(temp_state)
+
+    metrics_ok = target_client.get("/metrics/auth-e2e-inc-1", headers=svc_hdrs)
+    assert metrics_ok.status_code == 200
+    assert metrics_ok.json()["status"] == "degraded"
+
+    assert orch_client.get("/llm-call-counters", headers=valid_hdrs).status_code == 200
+
+    # Orchestrator proxy endpoints require operator key and forward service key
+    def proxy_post(url, *args, **kwargs):
+        hdrs = kwargs.get("headers") or {}
+        if "/faults/" in url:
+            ftype = url.split("/faults/", 1)[1].split("?", 1)[0]
+            inc_q = (kwargs.get("params") or {}).get("incident_id", "default")
+            return target_client.post(f"/faults/{ftype}?incident_id={inc_q}", headers=hdrs)
+        if url.endswith("/reset"):
+            inc_q = (kwargs.get("params") or {}).get("incident_id", "default")
+            return target_client.post(f"/reset?incident_id={inc_q}", headers=hdrs)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    assert orch_client.post("/target/faults/memory_pressure?incident_id=proxy-inc", headers=svc_hdrs).status_code == 401
+    with patch("orchestrator.main.httpx.post", side_effect=proxy_post):
+        proxy_fault = orch_client.post("/target/faults/memory_pressure?incident_id=proxy-inc", headers=valid_hdrs)
+        assert proxy_fault.status_code == 200
+        assert proxy_fault.json()["metrics"]["status"] == "degraded"
+        proxy_reset = orch_client.post("/target/reset?incident_id=proxy-inc", headers=valid_hdrs)
+        assert proxy_reset.status_code == 200
+        assert proxy_reset.json()["metrics"]["status"] == "healthy"
 
     gw_ok = gw_client.post(f"/confirm/{tok}", headers=valid_hdrs)
     assert gw_ok.status_code == 200
     assert gw_ok.json()["result"] == "approved"
 
-    reset_ok = target_client.post("/reset?incident_id=temp-reset-check", headers=valid_hdrs)
+    reset_ok = target_client.post("/reset?incident_id=temp-reset-check", headers=svc_hdrs)
     assert reset_ok.status_code == 200
     assert reset_ok.json()["metrics"]["status"] == "healthy"
 
@@ -160,21 +212,25 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
     temp_state = clients["env"]["state_path"]
     temp_lock = clients["env"]["lock_path"]
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", TEST_KEY)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", TEST_SERVICE_KEY)
 
     valid_hdrs = {"X-Aegis-Key": TEST_KEY}
+    svc_hdrs = {"X-Aegis-Key": TEST_SERVICE_KEY}
     wrong_same_len = "X" + TEST_KEY[1:]
     inc_id = "auth-e2e-inc-ws"
 
-    fault_r = target_client.post(f"/faults/cpu_pressure?incident_id={inc_id}", headers=valid_hdrs)
+    fault_r = target_client.post(f"/faults/cpu_pressure?incident_id={inc_id}", headers=svc_hdrs)
     assert fault_r.status_code == 200
 
     forwarded_confirm_calls = []
+    forwarded_eval_headers = []
     captured_eval_tokens = []
 
     def routed_httpx_post(url, *args, **kwargs):
         headers = kwargs.get("headers") or {}
         json_body = kwargs.get("json")
         if url.endswith("/evaluate"):
+            forwarded_eval_headers.append(dict(headers))
             resp = gw_client.post("/evaluate", json=json_body, headers=headers)
             body = resp.json()
             if body.get("token"):
@@ -320,6 +376,9 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
             time.sleep(0.05)
 
         assert done_data is not None
+        assert forwarded_eval_headers and forwarded_eval_headers[0].get("X-Aegis-Key") == TEST_SERVICE_KEY
+        purged_app = orch_store.get_approval_record(inc_id)
+        assert purged_app is not None and purged_app["status"] == "used" and purged_app["token"] == ""
         t_gws.join(timeout=5.0)
         t_iws.join(timeout=5.0)
         assert not t_gws.is_alive() and not t_iws.is_alive()
@@ -345,14 +404,17 @@ def test_orchestrator_forwards_key_and_redacts_tokens_across_all_channels(client
 
 def test_cors_restricted_to_local_dashboard_origin(clients, monkeypatch):
     monkeypatch.setenv("AEGIS_APPROVAL_KEY", TEST_KEY)
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", TEST_SERVICE_KEY)
     hdrs_evil = {"Origin": "https://evil.example.com", "X-Aegis-Key": TEST_KEY}
     hdrs_good = {"Origin": "http://localhost:5173", "X-Aegis-Key": TEST_KEY}
-    for name, client, path in [
-        ("gateway", clients["gw"], "/audit-log"),
-        ("orchestrator", clients["orch"], "/incidents"),
-        ("target_system", clients["target"], "/metrics/default"),
+    svc_evil = {"Origin": "https://evil.example.com", "X-Aegis-Key": TEST_SERVICE_KEY}
+    svc_good = {"Origin": "http://localhost:5173", "X-Aegis-Key": TEST_SERVICE_KEY}
+    for name, client, path, h_evil, h_good in [
+        ("gateway", clients["gw"], "/audit-log", hdrs_evil, hdrs_good),
+        ("orchestrator", clients["orch"], "/incidents", hdrs_evil, hdrs_good),
+        ("target_system", clients["target"], "/metrics/default", svc_evil, svc_good),
     ]:
-        evil = client.get(path, headers=hdrs_evil)
+        evil = client.get(path, headers=h_evil)
         assert "access-control-allow-origin" not in evil.headers, name
-        good = client.get(path, headers=hdrs_good)
+        good = client.get(path, headers=h_good)
         assert good.headers.get("access-control-allow-origin") == "http://localhost:5173", name
