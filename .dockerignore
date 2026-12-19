@@ -1,0 +1,15 @@
+.git/
+.env
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+dashboard/dist/
+audit_log/
+memory_engine/qdrant_storage/
+target_system/runtime/
+eval/.b11_runtime/
+lab/ground_truth.json
+tests/

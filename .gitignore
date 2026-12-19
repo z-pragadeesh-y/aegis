@@ -1,17 +1,27 @@
+# Python & virtual environments
 venv/
+.venv/
+env/
 __pycache__/
-*.pyc
-.env
-node_modules/
-dist/
-build/
+*.py[cod]
 .pytest_cache/
+
+# Secrets & IDE metadata
+.env
 .vscode/
 .idea/
 .DS_Store
-target_system/runtime/
-memory_engine/qdrant_storage/
+
+# Frontend build outputs & dependencies
+node_modules/
+dist/
+build/
+dashboard/dist/
+
+# Local runtime state, databases & Qdrant storage
 audit_log/*.db
-demo_scripts/video_scratch/
+audit_log/*.db-*
+memory_engine/qdrant_storage/
+target_system/runtime/
 lab/ground_truth.json
 eval/.b11_runtime/

@@ -1,14 +1,13 @@
-fastapi
-uvicorn
-pydantic
-python-dotenv
-httpx
-qdrant-client
-groq
-google-generativeai
-websockets
-sqlalchemy
-pyyaml
-docker
-sentence-transformers
-filelock
+# Runtime dependencies (pinned to verified versions)
+docker==7.2.0
+fastapi==0.141.1
+filelock==3.32.5
+groq==1.7.0
+httpx==0.28.1
+pydantic==2.13.5
+python-dotenv==1.2.3
+pyyaml==6.0.3
+qdrant-client==1.19.0
+sentence-transformers==6.0.1
+uvicorn==0.52.4
+websockets==17.1
