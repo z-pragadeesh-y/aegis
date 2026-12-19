@@ -151,5 +151,5 @@ aegis/
 └── docs/              # ARCHITECTURE.md, SECURITY.md, EVALUATION.md, LIMITATIONS.md, PRD docx
 ```
 
-## Open Decisions
-- **License**: No `LICENSE` file has been added yet (open decision before public release/distribution).
+## License
+Released under the [MIT License](LICENSE) (`Copyright (c) 2026 Pragadeesh M`).
