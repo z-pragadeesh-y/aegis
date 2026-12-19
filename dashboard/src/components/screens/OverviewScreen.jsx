@@ -10,16 +10,8 @@ import {
   RotateCcw,
   Server,
 } from 'lucide-react'
-import {
-  EmptyState,
-  formatCountdown,
-  formatShortTime,
-  MetricTile,
-  NoticeBanner,
-  Panel,
-  ReversibleBadge,
-  StatusBadge,
-} from '../ui/Primitives'
+import { EmptyState, MetricTile, NoticeBanner, Panel, ReversibleBadge, StatusBadge } from '../ui/Primitives'
+import { formatCountdown, formatShortTime } from '../../utils/format'
 
 const TERMINAL_STATUSES = new Set(['done', 'failed', 'expired', 'rejected', 'interrupted'])
 const CORE_SERVICES = ['web', 'orders', 'store']

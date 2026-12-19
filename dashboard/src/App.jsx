@@ -60,7 +60,7 @@ export function App() {
             <NoticeBanner
               tone="amber"
               icon={WifiOff}
-              message="WebSocket connection interrupted; attempting automatic reconnect..."
+              message="Live updates were interrupted. Reconnecting automatically."
             />
           ) : null}
 
@@ -105,6 +105,8 @@ export function App() {
               auditLogs={aegis.auditLogs}
               auditVerify={aegis.auditVerify}
               onRefreshAudit={aegis.refreshAudit}
+              apiStatus={aegis.apiStatus}
+              incidents={aegis.incidents}
             />
           ) : null}
         </main>
