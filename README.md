@@ -1,8 +1,27 @@
-# Aegis — Autonomous Multi-Agent SRE Incident Response System
+# Aegis - AI Incident Response with Human-Approved Remediation
 
-Aegis is a single-host autonomous SRE incident-response prototype combining a dependency-aware LLM agent swarm, a fail-closed AST Policy Gateway, host/container execution isolation, Qdrant semantic memory for recurring faults, SQLite persistence with hash-chained audit logs, and a real-time React Mission Control UI.
+Aegis is a single-host incident-response prototype. A team of LLM agents diagnoses faults in a small Docker lab (web, orders, store), proposes a fix, and waits for a human to approve it. A fail-closed policy gateway checks every action, health probes verify the recovery, and verified fixes are remembered in Qdrant. State is stored in SQLite with a hash-chained audit log, and a React dashboard shows it all live.
 
 ---
+
+## Screenshots
+
+A real incident on the Docker lab: Aegis diagnoses a CPU fault, proposes a fix, waits for an operator to approve it, then verifies recovery.
+
+![Overview](docs/images/overview.png)
+*Overview: live service health, pending approvals and lab controls.*
+
+![Investigation](docs/images/investigation.png)
+*Investigation: diagnosis with evidence checked against real telemetry, the proposed action, and the approval card with its countdown.*
+
+![Topology](docs/images/topology.png)
+*Topology: the root-cause service is ringed and the failing link is highlighted.*
+
+![Verification](docs/images/verification.png)
+*Verification: recovery confirmed by repeated health checks, not by the model.*
+
+![Audit](docs/images/audit.png)
+*Audit: every policy decision is recorded in a hash-chained log that can be verified.*
 
 ## Architecture Overview
 
