@@ -15,7 +15,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
 
 
-def _probe(url: str, headers: dict | None = None, timeout: float = 2.0) -> bool:
+def _probe(url: str, headers: dict | None = None, timeout: float = 5.0) -> bool:
     try:
         req = urllib.request.Request(url, headers=headers or {})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -24,7 +24,7 @@ def _probe(url: str, headers: dict | None = None, timeout: float = 2.0) -> bool:
         return False
 
 
-def _wait_ready(name: str, url: str, headers: dict | None = None, timeout_s: float = 30.0) -> bool:
+def _wait_ready(name: str, url: str, headers: dict | None = None, timeout_s: float = 120.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if _probe(url, headers=headers):
