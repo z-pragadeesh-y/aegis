@@ -31,9 +31,9 @@ def main():
         
     print("\nSetup completed successfully!")
     print("Next steps:")
-    print("1. Fill in your GROQ_API_KEY or GEMINI_API_KEY in .env")
-    print("2. Run 'docker-compose up -d' to start Qdrant")
-    print("3. Run the LLM test script: python demo_scripts/test_llm_call.py")
+    print("1. Fill in GROQ_API_KEY and AEGIS_APPROVAL_KEY in .env")
+    print("2. Start all services: python scripts/start_all.py")
+    print("3. Run end-to-end Docker lab demo: python scripts/run_demo.py")
 
 if __name__ == "__main__":
     main()

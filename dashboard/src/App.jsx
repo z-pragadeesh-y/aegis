@@ -18,7 +18,7 @@ function App() {
   const [approvalKey, setApprovalKey] = useState('')
 
   // Trigger form state
-  const [triggerId, setTriggerId] = useState(`inc-p5-${Math.floor(Math.random() * 8999 + 1000)}`)
+  const [triggerId, setTriggerId] = useState(`inc-ui-${Math.floor(Math.random() * 8999 + 1000)}`)
   const [faultType, setFaultType] = useState('memory_pressure')
   const [triggerDesc, setTriggerDesc] = useState('Critical memory leak on checkout service causing high memory pressure')
   const [triggerAction, setTriggerAction] = useState('')
@@ -344,7 +344,7 @@ function App() {
       <header className="header">
         <div className="header-title">
           <h1>AEGIS // MISSION CONTROL</h1>
-          <span className="badge-tag">PHASE 5 LIVE COCKPIT</span>
+          <span className="badge-tag">LIVE SRE COCKPIT</span>
         </div>
         <div className="status-indicators">
           <div className="status-item">
