@@ -62,6 +62,14 @@ def pytest_unconfigure(config):
         shutil.rmtree(_BOOT_TMPDIR, ignore_errors=True)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def prewarm_embedding_model():
+    """Pre-load local embedding model once per pytest session so unit tests do not time out."""
+    import memory_engine.memory as memory_mod
+
+    memory_mod.get_embedding_model()
+
+
 @pytest.fixture
 def isolated_env(tmp_path, monkeypatch):
     """Per-test isolation of audit SQLite DB, runtime state.json, approval tokens, and incidents_db."""

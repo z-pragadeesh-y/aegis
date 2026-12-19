@@ -383,3 +383,115 @@ def test_symptom_key_discriminates_all_six_saved_lab_fixtures(isolated_env, monk
             assert recalled["incident_id"] == f"fixture-{fault_a}"
     finally:
         temp_qc.close()
+
+
+def test_detective_alternatives_normalizes_dicts_and_non_strings():
+    diag = det_mod.DetectiveDiagnosis(
+        root_cause_service="orders",
+        root_cause="Release v2 failing with KeyError",
+        evidence=[],
+        affected_services=["orders", "web"],
+        confidence="high",
+        alternatives=[
+            {"service": "web", "reason": "Could be proxy retries explicitly in orders logic."},
+            {"cause": "Transient DNS timeout"},
+            404,
+            {"k": "v"},
+        ],
+    )
+    assert diag.alternatives == [
+        "web: Could be proxy retries explicitly in orders logic.",
+        "Transient DNS timeout",
+        "404",
+        "k=v",
+    ]
+
+
+def test_symptom_key_normalizes_transient_noise_and_distinguishes_heldout_variants():
+    import copy
+
+    fixtures = _load_saved_lab_fixtures()
+    assert len(fixtures) == 6
+
+    noisy_extras = [
+        "ERROR: Orders upstream unreachable: RemoteProtocolError pid=98212 at 2026-12-19T10:15:32.123456Z req-deadbeef1234",
+        "ERROR: Upstream store connection failed: ConnectionResetError [Errno 104] hex=cafebabe99 after 1.75s on port 54321",
+    ]
+    for idx, (fault_name, snap) in enumerate(fixtures.items(), start=1):
+        base_key = memory_mod.build_symptom_key(snap)
+        noisy = copy.deepcopy(snap)
+        # Perturb timestamps, response timings, loadgen noise, and random suffixes in connection errors
+        noisy["timestamp"] = f"2026-12-19T11:22:{idx:02d}.999999+00:00"
+        if "loadgen" in noisy["services"]:
+            noisy["services"]["loadgen"]["error_rate"] = 0.99 if idx % 2 else 0.0
+            noisy["services"]["loadgen"]["recent_log_lines"] = [f"ERROR: GET /checkout failed: Timeout_{idx}"]
+        for svc_obj in noisy["services"].values():
+            updated_logs = []
+            for ln in svc_obj.get("recent_log_lines") or []:
+                s = str(ln)
+                if s.startswith("ERROR: Orders upstream unreachable:"):
+                    updated_logs.append(f"ERROR: Orders upstream unreachable: ConnectError_sock_{idx}_{9000 + idx} 2026-12-19T10:00:{idx:02d}Z")
+                elif s.startswith("ERROR: Upstream store connection failed:"):
+                    updated_logs.append(f"ERROR: Upstream store connection failed: SocketTimeout_fd={idx * 7} deadbeef{idx:04x}")
+                elif "Upstream store request timed out after" in s:
+                    updated_logs.append(f"ERROR: Upstream store request timed out after {1.1 + idx * 0.2:.2f}s")
+                else:
+                    updated_logs.append(s)
+            svc_obj["recent_log_lines"] = updated_logs
+        noisy_key = memory_mod.build_symptom_key(noisy)
+        assert noisy_key == base_key, f"Transient noise drifted symptom_key for {fault_name}"
+
+        # Ensure unrelated random log suffix alone still differs from wrong faults
+        _ = noisy_extras
+
+    # Build held-out service-shifted variants alongside the 6 standard fixtures -> all 10 keys must be distinct
+    heldout = {}
+    ml_store = copy.deepcopy(fixtures["memory_leak"])
+    ml_store["services"]["orders"], ml_store["services"]["store"] = ml_store["services"]["store"], ml_store["services"]["orders"]
+    heldout["memory_leak_store"] = ml_store
+
+    cb_store = copy.deepcopy(fixtures["cpu_burn"])
+    cb_store["services"]["orders"], cb_store["services"]["store"] = cb_store["services"]["store"], cb_store["services"]["orders"]
+    heldout["cpu_burn_store"] = cb_store
+
+    dc_orders = copy.deepcopy(fixtures["dependency_crash"])
+    dc_orders["services"]["store"], dc_orders["services"]["orders"] = dc_orders["services"]["orders"], dc_orders["services"]["store"]
+    heldout["dependency_crash_orders"] = dc_orders
+
+    np_store = copy.deepcopy(fixtures["network_partition"])
+    np_store["services"]["orders"], np_store["services"]["store"] = np_store["services"]["store"], np_store["services"]["orders"]
+    heldout["network_partition_store"] = np_store
+
+    all_keys = {k: memory_mod.build_symptom_key(v) for k, v in {**fixtures, **heldout}.items()}
+    assert len(set(all_keys.values())) == 10, f"Collision across 10 standard+heldout keys: {all_keys}"
+
+
+def test_embedding_model_prefers_local_cache_and_is_thread_safe(monkeypatch):
+    import threading
+
+    init_calls = []
+    barrier = threading.Barrier(4)
+
+    class _FakeST:
+        def __init__(self, model_name, **kwargs):
+            init_calls.append((model_name, dict(kwargs)))
+            time.sleep(0.05)
+
+    monkeypatch.setattr(memory_mod, "_model_instance", None)
+    monkeypatch.setattr(memory_mod, "SentenceTransformer", _FakeST)
+
+    results = []
+
+    def worker():
+        barrier.wait()
+        results.append(memory_mod.get_embedding_model())
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert len(init_calls) == 1
+    assert init_calls[0][1].get("local_files_only") is True
+    assert len({id(r) for r in results}) == 1

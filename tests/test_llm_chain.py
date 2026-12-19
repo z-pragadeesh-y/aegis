@@ -388,3 +388,55 @@ def test_eval_resumable_checkpoint_and_daily_budget_not_run(tmp_path):
     assert summary["not_run_count"] == 1
     assert summary["failed_runs_count"] == 0
     assert summary["verified_resolved"] == 1
+
+
+def test_llm_400_json_validate_or_truncation_retries_once_then_falls_back_or_fails_closed(isolated_env, monkeypatch):
+    monkeypatch.setenv("AEGIS_MODELS", "m-primary,m-secondary")
+    llm_mod.reset_llm_state()
+
+    class _FakeBadRequestError(Exception):
+        pass
+
+    # 1) Retries once on m-primary on 400 json_validate_failed and succeeds without hitting m-secondary
+    calls1 = []
+
+    def retry_recovers(**kwargs):
+        calls1.append(kwargs["model"])
+        if len(calls1) == 1:
+            raise _FakeBadRequestError("Error code: 400 - {'error': {'code': 'json_validate_failed', 'message': 'Failed to validate JSON'}}")
+        return _make_completion(json.dumps({"root_cause": "Orders KeyError", "confidence": 0.9}), kwargs["model"])
+
+    cli1 = type("C1", (), {"chat": type("Chat", (), {"completions": type("Comp", (), {"create": staticmethod(retry_recovers)})()})()})()
+    with patch("agents.llm.groq.Groq", return_value=cli1), patch("agents.llm.time.sleep"):
+        diag1 = detective.analyze_incident({"cpu_percent": 20.0}, api_key="k1")
+    assert diag1.root_cause == "Orders KeyError"
+    assert calls1 == ["m-primary", "m-primary"]
+
+    # 2) Truncation error retries once on m-primary then falls back to m-secondary and succeeds
+    calls2 = []
+
+    def trunc_then_fallback(**kwargs):
+        m = kwargs["model"]
+        calls2.append(m)
+        if m == "m-primary":
+            raise _FakeBadRequestError("Error code: 400 - Failed to generate JSON: max completion tokens reached")
+        return _make_completion(json.dumps({"root_cause": "Store slow", "confidence": 0.85}), m)
+
+    cli2 = type("C2", (), {"chat": type("Chat", (), {"completions": type("Comp", (), {"create": staticmethod(trunc_then_fallback)})()})()})()
+    with patch("agents.llm.groq.Groq", return_value=cli2), patch("agents.llm.time.sleep"):
+        diag2 = detective.analyze_incident({"cpu_percent": 20.0}, api_key="k2")
+    assert diag2.root_cause == "Store slow"
+    assert calls2 == ["m-primary", "m-primary", "m-secondary"]
+
+    # 3) Always failing 400 across all models retries once per model and fails closed
+    calls3 = []
+
+    def always_400(**kwargs):
+        calls3.append(kwargs["model"])
+        raise _FakeBadRequestError("Error code: 400 - {'error': {'code': 'json_validate_failed'}}")
+
+    cli3 = type("C3", (), {"chat": type("Chat", (), {"completions": type("Comp", (), {"create": staticmethod(always_400)})()})()})()
+    with patch("agents.llm.groq.Groq", return_value=cli3), patch("agents.llm.time.sleep"):
+        with pytest.raises(RuntimeError, match="exhausted"):
+            detective.analyze_incident({"cpu_percent": 20.0}, api_key="k3")
+    assert calls3 == ["m-primary", "m-primary", "m-secondary", "m-secondary"]

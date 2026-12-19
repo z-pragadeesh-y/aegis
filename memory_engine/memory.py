@@ -1,6 +1,7 @@
 import os
 import json
 import re
+import threading
 import uuid
 import numpy as np
 from datetime import datetime, timezone
@@ -21,13 +22,33 @@ RESPONSE_TIME_HIGH_THRESHOLD_MS = 500.0
 
 def _normalize_error_pattern(line: str) -> str:
     txt = str(line).strip()
-    # Normalize transient upstream exception names (e.g. ReadError vs ConnectError) to the stable error prefix
-    if txt.startswith("ERROR: Orders upstream unreachable:"):
-        return "ERROR: Orders upstream unreachable"
-    if txt.startswith("ERROR: Upstream store connection failed:"):
-        return "ERROR: Upstream store connection failed"
+    # Normalize ISO/Unix timestamps, incident IDs, UUIDs, and generated request/hex identifiers.
+    txt = re.sub(
+        r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b",
+        "<ts>",
+        txt,
+    )
     txt = re.sub(r"\binc-[a-zA-Z0-9_-]+\b", "<incident>", txt)
+    txt = re.sub(
+        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+        "<id>",
+        txt,
+    )
+    txt = re.sub(r"\b(?:ord|req|tx|sess|trace|pod|ctr)-[a-zA-Z0-9_-]+\b", "<id>", txt)
     txt = re.sub(r"\b[0-9a-f]{8,}\b", "<id>", txt)
+
+    # Collapse random/transient suffixes on connection error strings while preserving the core phrase.
+    m_conn = re.match(
+        r"^(ERROR:\s*(?:Orders upstream unreachable|Upstream store connection failed|[^:]*\b(?:connection\s+(?:error|failed|refused|reset|timed\s+out)|unreachable)\b))(?:\s*[:\-(].*)?$",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    if m_conn:
+        txt = m_conn.group(1).strip()
+
+    # Collapse version tags and numeric jitter/ports/durations while preserving alphabetic structure.
+    txt = re.sub(r"\brelease v\d+(?:\.\d+)*\b", "release <ver>", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\d+(?:\.\d+)?", "<n>", txt)
     return txt
 
 
@@ -39,13 +60,13 @@ def build_symptom_key(metrics: Dict[str, Any]) -> str:
     services = metrics.get("services")
     if isinstance(services, dict) and any(k in services for k in ("web", "orders", "store")):
         svc_summary: Dict[str, Any] = {}
-        for svc_name in ("web", "orders", "store", "loadgen"):
+        for svc_name in ("web", "orders", "store"):
             svc = services.get(svc_name) or {}
             err_lines = sorted(
                 {
                     _normalize_error_pattern(ln)
                     for ln in (svc.get("recent_log_lines") or [])
-                    if str(ln).upper().startswith("ERROR:")
+                    if str(ln).strip().upper().startswith("ERROR:")
                 }
             )
             svc_summary[svc_name] = {
@@ -83,13 +104,20 @@ def build_symptom_key(metrics: Dict[str, Any]) -> str:
     }
     return json.dumps(key_obj, sort_keys=True)
 
+_MODEL_LOCK = threading.Lock()
 _model_instance: Optional[SentenceTransformer] = None
 _qdrant_client_instance: Optional[QdrantClient] = None
+
 
 def get_embedding_model() -> SentenceTransformer:
     global _model_instance
     if _model_instance is None:
-        _model_instance = SentenceTransformer("all-MiniLM-L6-v2")
+        with _MODEL_LOCK:
+            if _model_instance is None:
+                try:
+                    _model_instance = SentenceTransformer("all-MiniLM-L6-v2", local_files_only=True)
+                except Exception:
+                    _model_instance = SentenceTransformer("all-MiniLM-L6-v2")
     return _model_instance
 
 def get_qdrant_client(force_new: bool = False) -> QdrantClient:

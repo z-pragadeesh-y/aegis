@@ -223,6 +223,23 @@ def _backoff_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _is_retryable_400_or_truncation(exc: Exception) -> bool:
+    """Return True for Groq 400 json_validate_failed or token-truncation errors worth one retry."""
+    msg = str(exc).lower()
+    name = type(exc).__name__.lower()
+    if "json_validate_failed" in msg or "failed to validate json" in msg:
+        return True
+    is_400 = ("400" in msg) or ("badrequest" in name)
+    if is_400 and (
+        "json" in msg
+        or "max completion tokens" in msg
+        or "max_completion_tokens" in msg
+        or "truncat" in msg
+    ):
+        return True
+    return False
+
+
 def _should_switch_immediately(exc: Exception) -> bool:
     msg = str(exc).lower()
     name = type(exc).__name__.lower()
@@ -259,6 +276,7 @@ def _execute_with_model_chain(
             continue
 
         rpm_attempts = 0
+        bad_400_attempts = 0
         other_attempts = 0
         while True:
             try:
@@ -298,6 +316,20 @@ def _execute_with_model_chain(
                         continue
                     msg = f"{model_name}: exhausted short 429 retries ({exc})"
                     errors.append(msg)
+                    break
+
+                if _is_retryable_400_or_truncation(exc):
+                    if bad_400_attempts < 1:
+                        bad_400_attempts += 1
+                        logger.warning(
+                            "[LLM] %s model=%s retryable 400/truncation (attempt 1/1), retrying once: %s",
+                            agent_name,
+                            model_name,
+                            exc,
+                        )
+                        _backoff_sleep(0.25)
+                        continue
+                    errors.append(f"{model_name}: {exc}")
                     break
 
                 if _should_switch_immediately(exc):

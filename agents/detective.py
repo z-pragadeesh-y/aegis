@@ -65,6 +65,36 @@ class DetectiveDiagnosis(BaseModel):
     verified_evidence_count: int = 0
     dropped_evidence_count: int = 0
 
+    @field_validator("alternatives", mode="before")
+    def normalize_alternatives(cls, v):
+        if v is None:
+            return []
+        items = list(v) if isinstance(v, (list, tuple)) else [v]
+        normalized: List[str] = []
+        for item in items[:5]:
+            if isinstance(item, str):
+                text = item.strip()
+            elif isinstance(item, dict):
+                svc = str(item.get("service", "")).strip()
+                reason = str(
+                    item.get("reason")
+                    or item.get("cause")
+                    or item.get("hypothesis")
+                    or item.get("description")
+                    or ""
+                ).strip()
+                if svc and reason:
+                    text = f"{svc}: {reason}"
+                elif reason:
+                    text = reason
+                else:
+                    text = "; ".join(f"{k}={val}" for k, val in item.items()).strip()
+            else:
+                text = str(item).strip()
+            if text:
+                normalized.append(text[:300])
+        return normalized
+
     @field_validator("root_cause", "root_cause_service")
     def validate_non_empty(cls, v):
         if not isinstance(v, str) or not v.strip():
