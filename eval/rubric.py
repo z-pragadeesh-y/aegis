@@ -1,6 +1,6 @@
 """Diagnosis keyword rubric and remediation fix table locked before running evaluation."""
 
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 FAULTS: List[str] = [
     "memory_pressure",
@@ -91,3 +91,48 @@ def check_diagnosis(fault: str, root_cause: str) -> Tuple[bool, List[str]]:
 def check_action(fault: str, action_type: str) -> bool:
     """Return True if action_type belongs to the ground-truth fix set for fault."""
     return (action_type or "") in FIX_TABLE[fault]
+
+
+# Real Docker lab rubric (locked before Batch 11 evaluation)
+DOCKER_LAB_FAULTS: List[str] = [
+    "memory_leak",
+    "cpu_burn",
+    "slow_dependency",
+    "dependency_crash",
+    "network_partition",
+    "bad_deploy",
+]
+
+DOCKER_EXPECTED_ROOT_SERVICE: Dict[str, str] = {
+    "memory_leak": "orders",
+    "cpu_burn": "orders",
+    "slow_dependency": "store",
+    "dependency_crash": "store",
+    "network_partition": "orders",
+    "bad_deploy": "orders",
+}
+
+DOCKER_FIX_TABLE: Dict[str, Set[str]] = {
+    "memory_leak": {"restart_service", "restart_instance", "replace_instance"},
+    "cpu_burn": {"throttle_process", "restart_service", "restart_instance"},
+    "slow_dependency": {"restart_service", "restart_instance"},
+    "dependency_crash": {"restart_service", "restart_instance", "replace_instance"},
+    "network_partition": {"reroute_traffic", "restart_instance"},
+    "bad_deploy": {"rollback_deploy"},
+}
+
+HELD_OUT_VARIANTS: List[Tuple[str, str]] = [
+    ("memory_leak", "store"),
+    ("cpu_burn", "store"),
+    ("dependency_crash", "orders"),
+    ("network_partition", "store"),
+]
+
+
+def check_docker_root_service(expected_service: str, predicted_service: Optional[str]) -> bool:
+    return (predicted_service or "") == expected_service
+
+
+def check_docker_action(fault: str, expected_service: str, action_type: Optional[str], target: Optional[str]) -> bool:
+    return ((action_type or "") in DOCKER_FIX_TABLE[fault]) and ((target or "") == expected_service)
+
