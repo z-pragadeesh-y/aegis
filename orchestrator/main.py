@@ -1,3 +1,4 @@
+import copy
 import os
 import json
 import time
@@ -11,16 +12,16 @@ from enum import Enum
 from typing import Dict, Any, List, Optional
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from dotenv import load_dotenv
 
 import orchestrator.store as orch_store
 from target_system.stub_metrics import get_current_metrics
 from target import get_target
 from agents.llm import get_last_model_used
-from agents.detective import analyze_incident, DetectiveDiagnosis
+from agents.detective import analyze_incident, DetectiveDiagnosis, get_service_topology
 from agents.remediator import propose_remediation, submit_to_policy_gateway, RemediatorAction
-from agents.sanitize import sanitize_log_lines
+from agents.sanitize import sanitize_log_lines, sanitize_untrusted_text
 from sandbox.executor import execute_action_in_sandbox
 from agents.verifier import verify_remediation, is_verifier_llm_enabled, VerifierResult
 from agents.communicator import generate_postmortem
@@ -37,6 +38,14 @@ ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 orch_store.init_orchestrator_db()
 
 
+REVERSIBLE_ACTION_TYPES = {
+    "throttle_process",
+    "reroute_traffic",
+    "trigger_circuit_breaker",
+    "rollback_deploy",
+}
+
+
 class IncidentStatus(str, Enum):
     detecting = "detecting"
     proposing_action = "proposing_action"
@@ -48,6 +57,7 @@ class IncidentStatus(str, Enum):
     done = "done"
     failed = "failed"
     expired = "expired"
+    rejected = "rejected"
     interrupted = "interrupted"
 
 class IncidentCreateRequest(BaseModel):
@@ -68,9 +78,20 @@ class IncidentState(BaseModel):
     recalled_memory_point_id: Optional[str] = None
     postmortem: Optional[str] = None
     interrupted_from: Optional[str] = None
+    approval_expires_at: Optional[str] = None
+    reversible: Optional[bool] = None
     event_log: List[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    @model_validator(mode="after")
+    def _populate_reversible_flag(self):
+        if isinstance(self.proposed_action, dict):
+            act = self.proposed_action.get("action_type")
+            self.reversible = (act in REVERSIBLE_ACTION_TYPES) if act else None
+        else:
+            self.reversible = None
+        return self
 
 incidents_db: Dict[str, IncidentState] = {}
 incident_locks_guard = threading.Lock()
@@ -524,6 +545,7 @@ def process_incident_flow(state: IncidentState, desired_action_type: Optional[st
             expires_at = verdict_res.get("expires_at")
             if token:
                 orch_store.save_pending_approval(state.incident_id, token, expires_at, deciding_rule)
+            state.approval_expires_at = expires_at
             state.status = IncidentStatus.awaiting_approval
             log_event(state, f"Action requires human approval (rule '{deciding_rule}'), expires: {expires_at}")
         else:
@@ -670,12 +692,128 @@ def confirm_incident_approval(incident_id: str, aegis_key: str = Depends(require
         return state
 
 
+@app.post("/incidents/{incident_id}/reject", response_model=IncidentState)
+def reject_incident_approval(incident_id: str, aegis_key: str = Depends(require_aegis_key)):
+    with _get_incident_lock(incident_id):
+        outcome, token, msg = orch_store.reject_pending_approval_and_transition(incident_id)
+        if outcome == "not_found":
+            raise HTTPException(status_code=404, detail=msg or "Incident not found")
+
+        row = orch_store.load_incident_state(incident_id)
+        assert row is not None
+        state = IncidentState(**row)
+        incidents_db[incident_id] = state
+
+        if outcome == "expired":
+            log_event(state, "Approval token expired before rejection; incident marked expired.")
+            raise HTTPException(status_code=409, detail=msg or "Approval token has expired")
+        if outcome != "claimed" or not token:
+            raise HTTPException(status_code=409, detail=msg or f"Incident is in '{state.status}' state")
+
+        gw_note = ""
+        try:
+            resp = httpx.post(
+                f"{GATEWAY_URL}/reject/{token}",
+                headers={"X-Aegis-Key": aegis_key},
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            gw_note = f" (gateway={resp.json().get('result')})"
+        except Exception as exc:
+            gw_note = f" (gateway notification warning: {exc})"
+
+        state.status = IncidentStatus.rejected
+        log_event(state, f"Operator rejected proposed action; approval invalidated and token purged{gw_note}.")
+        return state
+
+
+_FORBIDDEN_SNAPSHOT_KEYS = {"fault", "active_fault", "target_service", "ground_truth", "incident_id", "injected_at"}
+
+
+def _sanitize_snapshot_for_ui(raw_snap: Dict[str, Any]) -> Dict[str, Any]:
+    """Sanitize observed snapshot like Detective sees, stripping ground-truth keys and excluding loadgen."""
+    clean = copy.deepcopy(raw_snap or {})
+    for k in list(clean.keys()):
+        if k.lower() in _FORBIDDEN_SNAPSHOT_KEYS or "token" in k.lower() or "key" in k.lower():
+            clean.pop(k, None)
+
+    svcs = clean.get("services")
+    if isinstance(svcs, dict):
+        svcs.pop("loadgen", None)
+        for svc_name in list(svcs.keys()):
+            if svc_name not in ("web", "orders", "store"):
+                svcs.pop(svc_name, None)
+                continue
+            sdata = svcs.get(svc_name)
+            if not isinstance(sdata, dict):
+                continue
+            for sk in list(sdata.keys()):
+                if sk.lower() in _FORBIDDEN_SNAPSHOT_KEYS or "token" in sk.lower():
+                    sdata.pop(sk, None)
+            if "recent_log_lines" in sdata:
+                sdata["recent_log_lines"] = sanitize_log_lines(sdata.get("recent_log_lines") or [], max_lines=12, max_line_len=240)
+            if "log_lines" in sdata:
+                sdata["log_lines"] = sanitize_log_lines(sdata.get("log_lines") or [], max_lines=12, max_line_len=240)
+
+    if isinstance(clean.get("recent_log_lines"), list):
+        filtered = [ln for ln in clean["recent_log_lines"] if not str(ln).lstrip().startswith("[loadgen]")]
+        clean["recent_log_lines"] = sanitize_log_lines(filtered, max_lines=12, max_line_len=240)
+    if isinstance(clean.get("log_lines"), list):
+        clean["log_lines"] = sanitize_log_lines(clean["log_lines"], max_lines=12, max_line_len=240)
+    return clean
+
+
+@app.get("/target/snapshot")
+def get_target_snapshot(_: str = Depends(require_aegis_key)):
+    backend = get_target()
+    try:
+        raw_snap = backend.observe("default")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Target observation unavailable: {exc}") from exc
+
+    raw_topo = get_service_topology()
+    ui_services = [s for s in (raw_topo.get("services") or ["web", "orders", "store"]) if s != "loadgen"]
+    ui_deps: Dict[str, List[str]] = {}
+    for svc in ui_services:
+        ui_deps[svc] = [d for d in (raw_topo.get("dependencies", {}).get(svc) or []) if d != "loadgen"]
+    topology = {
+        "services": ui_services,
+        "dependencies": ui_deps,
+        "call_chain": " -> ".join(ui_services),
+    }
+
+    return {
+        "target_mode": backend.backend_name,
+        "available_faults": backend.available_faults(),
+        "topology": topology,
+        "snapshot": _sanitize_snapshot_for_ui(raw_snap),
+    }
+
+
 @app.post("/target/faults/{fault_type}")
 def proxy_inject_fault(
     fault_type: str,
     incident_id: str = "default",
+    service: Optional[str] = None,
+    severity: float = 1.0,
     _: str = Depends(require_aegis_key),
 ):
+    backend = get_target()
+    if backend.backend_name == "docker":
+        try:
+            res = backend.inject_fault(fault_type, service=service, severity=severity)
+            return {
+                "status": "injected",
+                "target_mode": "docker",
+                "fault_type": fault_type,
+                "target_service": res.get("target"),
+                "inject_seconds": res.get("inject_seconds"),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Docker lab fault injection failed: {exc}") from exc
+
     service_key = os.getenv("AEGIS_SERVICE_KEY", "").strip()
     if not service_key:
         raise HTTPException(status_code=503, detail="Service authentication key not configured")
@@ -703,6 +841,14 @@ def proxy_reset_target(
     incident_id: str = "default",
     _: str = Depends(require_aegis_key),
 ):
+    backend = get_target()
+    if backend.backend_name == "docker":
+        try:
+            res = backend.reset()
+            return {"status": "reset", "target_mode": "docker", "result": res}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Docker lab reset failed: {exc}") from exc
+
     service_key = os.getenv("AEGIS_SERVICE_KEY", "").strip()
     if not service_key:
         raise HTTPException(status_code=503, detail="Service authentication key not configured")

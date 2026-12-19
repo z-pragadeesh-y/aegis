@@ -465,6 +465,44 @@ def confirm_action(token: str, _: str = Depends(require_aegis_key)):
         return ConfirmResponse(result=result)
 
 
+@app.post("/reject/{token}", response_model=ConfirmResponse)
+def reject_action(token: str, _: str = Depends(require_aegis_key)):
+    tok_hash = hash_token(token)
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+
+    with _DB_LOCK:
+        with get_db_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM gateway_tokens WHERE token_hash = ?",
+                (tok_hash,),
+            ).fetchone()
+            if row is None or int(row["used"]) != 0:
+                conn.rollback()
+                return ConfirmResponse(result="not_found")
+
+            cur = conn.execute(
+                "UPDATE gateway_tokens SET used = 1, used_at = ? WHERE token_hash = ? AND used = 0",
+                (now_iso, tok_hash),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return ConfirmResponse(result="not_found")
+            conn.commit()
+
+        payload_dict = json.loads(row["action_payload"])
+        insert_audit_log(
+            action_type=row["action_type"],
+            payload=payload_dict,
+            verdict="rejected",
+            deciding_rule=row["deciding_rule"],
+            token=tok_hash,
+            timestamp=now_iso,
+        )
+        return ConfirmResponse(result="rejected")
+
+
 @app.get("/audit-log")
 def get_audit_log(limit: int = 50, _: str = Depends(require_aegis_key)):
     with _DB_LOCK:

@@ -124,6 +124,10 @@ def _row_to_state_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, 
             (row["incident_id"],),
         ).fetchall()
     ]
+    app_row = conn.execute(
+        "SELECT expires_at FROM approvals WHERE incident_id = ?",
+        (row["incident_id"],),
+    ).fetchone()
     return {
         "incident_id": row["incident_id"],
         "description": row["description"],
@@ -137,6 +141,7 @@ def _row_to_state_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, 
         "recalled_memory_point_id": row["recalled_memory_point_id"],
         "postmortem": row["postmortem"],
         "interrupted_from": row["interrupted_from"],
+        "approval_expires_at": app_row["expires_at"] if app_row is not None else None,
         "event_log": events,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -205,7 +210,7 @@ def append_event_log_db(incident_id: str, timestamp: str, entry: str, db_path: O
             conn.commit()
 
 
-_TERMINAL_STATUSES = {"done", "failed", "expired", "interrupted"}
+_TERMINAL_STATUSES = {"done", "failed", "expired", "interrupted", "rejected"}
 
 
 def purge_approval_token(incident_id: str, new_status: Optional[str] = None, db_path: Optional[str] = None) -> None:
@@ -418,6 +423,74 @@ def claim_pending_approval_and_transition(
 
             conn.execute(
                 "UPDATE incidents SET status = 'executing_action', updated_at = ? WHERE incident_id = ? AND status = 'awaiting_approval'",
+                (now_iso, incident_id),
+            )
+            conn.commit()
+            return "claimed", raw_token, None
+
+
+def reject_pending_approval_and_transition(
+    incident_id: str,
+    db_path: Optional[str] = None,
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """
+    Atomically reject a pending approval in SQLite, purge raw token, and transition incident to 'rejected'.
+    Returns (outcome, token, detail_message) where outcome is one of:
+      'claimed', 'not_found', 'expired', 'wrong_status', 'no_token'.
+    """
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    with _DB_WRITE_LOCK:
+        with _connect(db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            inc = conn.execute(
+                "SELECT status FROM incidents WHERE incident_id = ?",
+                (incident_id,),
+            ).fetchone()
+            if inc is None:
+                conn.rollback()
+                return "not_found", None, "Incident not found"
+
+            cur_status = inc["status"]
+            if cur_status != "awaiting_approval":
+                conn.rollback()
+                return "wrong_status", None, f"Incident is in '{cur_status}' state, not 'awaiting_approval'"
+
+            app = conn.execute(
+                "SELECT token, expires_at, status FROM approvals WHERE incident_id = ?",
+                (incident_id,),
+            ).fetchone()
+            if app is None:
+                conn.rollback()
+                return "no_token", None, "No approval token found on incident"
+
+            if app["status"] == "expired" or _is_expired_iso(app["expires_at"], now_dt):
+                conn.execute(
+                    "UPDATE approvals SET status = 'expired', token = '', updated_at = ? WHERE incident_id = ?",
+                    (now_iso, incident_id),
+                )
+                conn.execute(
+                    "UPDATE incidents SET status = 'expired', updated_at = ? WHERE incident_id = ?",
+                    (now_iso, incident_id),
+                )
+                conn.commit()
+                return "expired", None, "Approval token has expired"
+
+            if app["status"] != "pending":
+                conn.rollback()
+                return "wrong_status", None, f"Approval already '{app['status']}'"
+
+            raw_token = app["token"]
+            cur_upd = conn.execute(
+                "UPDATE approvals SET status = 'rejected', token = '', updated_at = ? WHERE incident_id = ? AND status = 'pending'",
+                (now_iso, incident_id),
+            )
+            if cur_upd.rowcount != 1:
+                conn.rollback()
+                return "wrong_status", None, "Concurrent approval update lost race"
+
+            conn.execute(
+                "UPDATE incidents SET status = 'rejected', updated_at = ? WHERE incident_id = ? AND status = 'awaiting_approval'",
                 (now_iso, incident_id),
             )
             conn.commit()

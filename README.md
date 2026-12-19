@@ -72,7 +72,7 @@ cd ..
 ```
 
 ### Start Services
-Launch Qdrant (`docker compose up -d`, optional — falls back to embedded disk) and the services in separate terminals so Vite explicitly binds IPv4 `127.0.0.1` on Windows:
+Launch Qdrant (`docker compose up -d`, optional — falls back to embedded disk) and either use `python scripts/start_all.py` or start the services individually:
 ```powershell
 uvicorn policy_gateway.main:app --host 127.0.0.1 --port 8001
 uvicorn orchestrator.main:app --host 127.0.0.1 --port 8002
@@ -80,9 +80,9 @@ uvicorn orchestrator.main:app --host 127.0.0.1 --port 8002
 # uvicorn target_system.api:app --host 127.0.0.1 --port 8003
 cd dashboard && npm run dev -- --host 127.0.0.1
 ```
-*(Note: `python scripts/start_all.py` launches all services together, but on Windows its `npm run dev` call binds Vite to IPv6 `localhost` while health-checking `127.0.0.1:5173` and times out unless Vite binds `127.0.0.1`.)*
+Dashboard checks: `cd dashboard && npm run lint && npm run build`.
 
-Open `http://127.0.0.1:5173` (or `http://localhost:5173`), enter your `AEGIS_APPROVAL_KEY` in the header password field, and inspect live incidents and `/audit-log` entries.
+Open `http://127.0.0.1:5173` (or `http://localhost:5173`), enter your `AEGIS_APPROVAL_KEY` in the top-bar Key field, and navigate **Overview**, **Incidents**, **Topology**, and **Audit & Security**.
 
 ---
 
