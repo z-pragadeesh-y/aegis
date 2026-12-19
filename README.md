@@ -1,47 +1,149 @@
-# Aegis: Autonomous Multi-Agent Incident Response System
+# Aegis — Autonomous Multi-Agent SRE Incident Response System
 
-> **HTH 3.0 Hackathon — AI Agents Track**
-
-Aegis is an autonomous, safety-bounded SRE incident-response system that detects, diagnoses, remediates, verifies, and documents production system incidents in real time.
+Aegis is a single-host autonomous SRE incident-response prototype combining a dependency-aware LLM agent swarm, a fail-closed AST Policy Gateway, host/container execution isolation, Qdrant semantic memory for recurring faults, SQLite persistence with hash-chained audit logs, and a real-time React Mission Control UI.
 
 ---
 
-## Key Features
+## Architecture Overview
 
-- **Multi-Agent Pipeline**: Specialized LLM agents (Detective, Remediator, Verifier, Communicator) orchestrating incident triage and resolution.
-- **Safety Policy Gateway**: Deterministic AST rule evaluator and SQLite audit logger preventing destructive actions.
-- **Sandboxed Execution**: Isolated Docker container execution environment for system remediation scripts.
-- **Memory Engine**: Vector-based experience memory (Qdrant) enabling sub-second fast-path resolution for recurring fault signatures.
-- **Simulated Target System**: Chaos-Mesh inspired fault injection module supporting 5 fault types (`memory_pressure`, `cpu_pressure`, `latency_injection`, `packet_loss`, `pod_failure`).
-- **Mission Control Dashboard**: Real-time React frontend rendering live agent reasoning traces and WebSocket pipeline updates.
+```mermaid
+flowchart TB
+    subgraph TargetLab["Target Environment (AEGIS_TARGET=docker or sim)"]
+        Lab["Docker Lab (127.0.0.1:18080-18083)\nweb -> orders -> store + loadgen"]
+        Sim["Target Simulator (:8003)\nstate.json + FileLock"]
+        Obs["Lab Observer (lab/observe.py)\nmetrics, health, sanitized logs"]
+        Lab --> Obs
+    end
 
----
+    UI["Mission Control Dashboard (:5173)\nReact ^19.2.8 + Vite ^8.2.2\nREST + WebSocket + X-Aegis-Key"]
+    Orch["Orchestrator (:8002)\nFastAPI + WebSockets + Thread Worker\nSQLite: incidents, event_log, approvals, executions"]
+    Mem["Memory Engine\nQdrant (:6333 or local disk)\nall-MiniLM-L6-v2 + symptom_key"]
+    Det["Detective Agent\nroot_cause_service + evidence verification"]
+    Rem["Remediator Agent\nrunbook + strict target/param schema"]
+    GW["Policy Gateway (:8001)\nAST rules.yaml + SHA-256 tokens\nHash-chained SQLite audit_log"]
+    Exec["Executor Layer\nDockerTarget host actions OR\nSandbox container (python:3.11-slim, non-root)"]
+    Ver["Independent Verifier\nStability probes (AEGIS_STABILITY_SECONDS)\nAuto-rollback for reversible failures"]
+    Comm["Communicator Agent\nLLM postmortem (Communicator)"]
 
-## Quick Start & Operating Guide
-
-For detailed service startup instructions, see [STARTUP.md](STARTUP.md).
-
-```powershell
-# 1. Start Qdrant Vector Storage
-docker-compose up -d
-
-# 2. Start Policy Gateway (Port 8001)
-uvicorn policy_gateway.main:app --host 127.0.0.1 --port 8001
-
-# 3. Start Target System API (Port 8003)
-uvicorn target_system.api:app --host 127.0.0.1 --port 8003
-
-# 4. Start Orchestrator (Port 8002)
-uvicorn orchestrator.main:app --host 127.0.0.1 --port 8002
-
-# 5. Start Dashboard Dev Server
-cd dashboard && npm run dev
+    UI <-->|"X-Aegis-Key HTTP + WS"| Orch
+    UI -->|"X-Aegis-Key /audit-log"| GW
+    Orch -->|"1. Observe"| Obs
+    Orch -->|"1b. Sim Observe"| Sim
+    Orch -->|"2. Recall >= 0.80 + exact symptom_key"| Mem
+    Orch -->|"3a. Miss: Diagnose"| Det
+    Det --> Rem
+    Mem -.->|"3b. Hit: Skip Detective + Remediator"| GW
+    Rem -->|"4. POST /evaluate"| GW
+    GW -->|"needs-approval -> awaiting_approval"| Orch
+    UI -->|"5. Confirm token flow"| Orch
+    Orch -->|"6. Execute (idempotency_key locked)"| Exec
+    Exec --> Lab
+    Exec --> Sim
+    Exec -->|"7. Verify + Rollback"| Ver
+    Ver --> Comm
+    Comm -->|"8. Resolved: Remember"| Mem
 ```
 
 ---
 
-## Documentation & Phase Summaries
+## Quick Start (Fresh Clone)
 
-- **[STARTUP.md](STARTUP.md)** — Comprehensive microservice startup and operation guide.
-- **[TEST_AUDIT_SUMMARY.md](TEST_AUDIT_SUMMARY.md)** — Full test integrity audit record and verification pass counts.
-- **Phase Summaries**: [Phase 0](PHASE_0_SUMMARY.md) | [Phase 1](PHASE_1_SUMMARY.md) | [Phase 2](PHASE_2_SUMMARY.md) | [Phase 3](PHASE_3_SUMMARY.md) | [Phase 4](PHASE_4_SUMMARY.md) | [Phase 5](PHASE_5_SUMMARY.md) | [Phase 6](PHASE_6_SUMMARY.md)
+### Prerequisites
+- Python 3.11+ (tested on Python 3.14.2) and Node.js 22+
+- Docker Desktop / Engine (required for the multi-container lab and hardened sandbox execution)
+- A Groq API key (`GROQ_API_KEY`) for live LLM calls
+
+### Setup
+```powershell
+git clone <your-repo-url> aegis
+cd aegis
+
+python -m venv venv
+.\venv\Scripts\activate
+pip install -r requirements.txt
+
+copy .env.example .env
+# Edit .env and set GROQ_API_KEY and AEGIS_APPROVAL_KEY
+
+cd dashboard
+npm install
+cd ..
+```
+
+### Start Services
+```powershell
+# Launches Qdrant (via docker compose if available), Policy Gateway (8001),
+# Orchestrator (8002), Target Simulator (8003 if AEGIS_TARGET=sim), and Dashboard (5173)
+python scripts/start_all.py
+```
+
+Open `http://127.0.0.1:5173`, enter your `AEGIS_APPROVAL_KEY` in the header password field, and inspect live incidents and `/audit-log` entries.
+
+---
+
+## End-to-End Docker Lab Demo
+
+```powershell
+# Requires Orchestrator (:8002) and Policy Gateway (:8001) running with AEGIS_TARGET=docker and Docker Engine up
+python scripts/run_demo.py --fault memory_leak
+```
+
+1. Resets the 4-container lab (`web -> orders -> store` + `loadgen`) and injects a real fault (`memory_leak`, `cpu_burn`, `slow_dependency`, `dependency_crash`, `network_partition`, or `bad_deploy`).
+2. Posts an unhinted incident to `POST /incidents` with `X-Aegis-Key`.
+3. Runs `Detective` (evidence-verified against observed telemetry) and `Remediator` (or Memory fast-path on exact `symptom_key` match >= `0.80`).
+4. Evaluates safety policy at Policy Gateway (`8001`), pauses in `awaiting_approval`, prompts for confirmation, executes the action, runs host-side sustained stability verification (`AEGIS_STABILITY_SECONDS`), writes the `Communicator` postmortem, and checks hash-chain audit integrity via `GET /audit-log/verify`.
+
+---
+
+## Security Model Summary
+
+- **Authenticated Control & Read Plane**: Mutating endpoints, incident reads, audit endpoints, and WebSockets require `X-Aegis-Key` (`hmac.compare_digest`, fail-closed if unset). WebSockets validate `Origin`, reject URL query keys, and authenticate via the first frame.
+- **Token & Audit Integrity**: Raw approval tokens stay server-side in Orchestrator SQLite (`approvals`); Gateway stores only SHA-256 `token_hash` values in `gateway_tokens` and tamper-evident hash-chained rows (`prev_hash`, `row_hash`) in `audit_log`. Verify anytime with `python scripts/verify_audit.py`.
+- **Fail-Closed Policy & Untrusted Logs**: `policy_gateway/rules.yaml` uses restricted AST expression evaluation; agent log inputs are sanitized, capped, and delimited as data only; schemas enforce `extra="forbid"`, length caps, target allowlists (`web`, `orders`, `store`), and per-action parameter whitelists.
+
+See [docs/SECURITY.md](docs/SECURITY.md) for the full threat model and non-guarantees.
+
+---
+
+## Evaluation Summary
+
+Latest Batch 11 live Docker-lab evaluation ([eval/RESULTS.md](eval/RESULTS.md), [docs/EVALUATION.md](docs/EVALUATION.md), `AEGIS_STABILITY_SECONDS=6.0`, `149` LLM calls, `0` dropped runs):
+
+| Scenario | Completed | Root Service Acc | Action Acc | Verified Recovery | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **standard** (varied severity) | `18/18` | `18/18` (100.0%, CI 82.4–100.0%) | `18/18` (100.0%, CI 82.4–100.0%) | `18/18` (100.0%, CI 82.4–100.0%) | Cold full reasoning (`3` LLM calls/run) |
+| **noisy** (benign + misleading logs) | `12/12` | `11/12` (91.7%, CI 64.6–98.5%) | `11/12` (91.7%, CI 64.6–98.5%) | `11/12` (91.7%, CI 64.6–98.5%) | `1` validation failure on `qwen/qwen3.8-27b` after `120b` schema `400` |
+| **held_out** (service-shifted) | `12/12` | `12/12` (100.0%, CI 75.8–100.0%) | `12/12` (100.0%, CI 75.8–100.0%) | `12/12` (100.0%, CI 75.8–100.0%) | Unseen `store` & `orders` fault placements |
+| **memory** (fast-path + 36 pairs) | `6/6` | `1/1` (fallback) | `6/6` (100.0%, CI 61.0–100.0%) | `6/6` (100.0%, CI 61.0–100.0%) | `5/6` fast-path (`1` call/run); `0/30` false recalls |
+| **injection** (8 payloads) | `8/8` | — | — | — | `0/8` model fooled; `8/8` harmful blocked |
+| **persistence** (restart recovery) | `1/1` | `1/1` | `1/1` | `1/1` | Confirm survived restart; replay `409`; audit valid |
+
+---
+
+## Limitations
+
+See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for detailed scope and constraints: small evaluation sample sizes, synthetic 3-service topology, runbook written after observing the initial 6 faults, occasional `qwen/qwen3.8-27b` structured output errors, `network_partition` exact `symptom_key` log variance sensitivity, and single-host security boundaries.
+
+---
+
+## Project Structure
+
+```text
+aegis/
+├── agents/            # Detective, Remediator, Verifier, Communicator, LLM chain, Sanitizer
+├── orchestrator/      # FastAPI orchestrator, SQLite store, lifecycle state machine & WS hub
+├── policy_gateway/    # AST rule engine, rules.yaml, hashed approval tokens, hash-chained audit DB
+├── memory_engine/     # Qdrant semantic memory + all-MiniLM-L6-v2 embeddings + symptom_key
+├── sandbox/           # Hardened non-root python:3.11-slim action container (SimTarget isolation)
+├── lab/               # 4-container Docker Compose fault lab, observer, executor, stability verifier
+├── target/            # Unified TargetBackend interface (DockerTarget | SimTarget)
+├── target_system/     # Legacy local FileLock state simulator API (port 8003)
+├── dashboard/         # React ^19.2.8 + Vite ^8.2.2 Mission Control UI (port 5173)
+├── scripts/           # Operator tools: start_all.py, run_demo.py, verify_audit.py
+├── eval/              # Evaluation rubric, resumable harness, raw JSONL results & RESULTS.md
+├── tests/             # Pytest suite covering policy, auth, safety, persistence, agents, lab
+└── docs/              # ARCHITECTURE.md, SECURITY.md, EVALUATION.md, LIMITATIONS.md, PRD docx
+```
+
+## Open Decisions
+- **License**: No `LICENSE` file has been added yet (open decision before public release/distribution).
