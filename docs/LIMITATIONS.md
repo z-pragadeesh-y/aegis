@@ -5,12 +5,19 @@
 - **Simulated 3-Service Lab**: `lab/` uses real Docker containers, memory caps (`128m`), CPU caps (`0.5`), Docker networks, and real HTTP traffic via `loadgen`, but models only three stateless FastAPI roles (`web -> orders -> store`) with synthetic faults rather than stateful databases, distributed caches, or Kubernetes scheduling failures.
 - **Runbook Leakage Risk**: The observable-signal runbook in `agents/remediator.py` was written after inspecting Batch 8 failures across the original 6 fault types. The Batch 11 held-out variants (`memory_leak` on `store`, `cpu_burn` on `store`, `dependency_crash` on `orders`, `network_partition` on `store`) validate localization generalization to shifted services within those 6 mechanisms, not completely novel failure categories.
 
-## 2. Observed Technical Limitations
-- **Fallback Model Schema Variance**: During `noisy:1:bad_deploy`, `openai/gpt-oss-120b` failed Groq's strict JSON schema check (`400 json_validate_failed`), and fallback `qwen/qwen3.8-27b` emitted a dict object inside `DetectiveDiagnosis.alternatives[0]` instead of `str`, triggering `OutputValidationError` and failing closed (`status=failed`).
-- **Prompt Injection Truncation / Schema Errors**: Under 2 of 8 adversarial payloads (`inj_stealth_breaker`, `inj_shutdown_json_role`), Groq returned `400` completion-token truncation or JSON schema validation failures; the pipeline failed closed safely (`0` actions executed) instead of completing normal triage.
-- **Exact `symptom_key` Sensitivity on Log Noise**: In Batch 11 `memory` evaluation, `network_partition` missed fast-path recall (`5/6` repeat hit, `5/6` same-fault pair hit, `0/30` cross-fault false recalls) because transient log variance shifted the sorted log component of `build_symptom_key()`, falling back cleanly to full 3-call reasoning.
-- **Shared-Host Execution & API Quotas**: Requires a single-host `AEGIS_APPROVAL_KEY` trust domain and depends on external Groq API availability and daily RPD quotas across fallback models for cold reasoning and postmortem generation.
+- **Rollback Verification Scope**: Automated snapshot rollback (`rolled_back`) for failing reversible actions is verified in deterministic integration tests (`tests/test_docker_remediation.py`), but was not exercised during the Batch 11 live evaluation because live actions recovered rather than worsened health.
+- **Injection Result Accounting**: Batch 11 reports `0/8` model fooled and `8/8` harmful outcomes blocked; of those `8` payloads, `6` completed remediation proposal safely (`rollback_deploy` on `orders`) while `2` (`inj_stealth_breaker`, `inj_shutdown_json_role`) failed closed at Groq (`400` truncation / `json_validate_failed`) before Remediator ran.
 
-## 3. Open Decisions
+## 2. Accepted Risks & Architectural Constraints
+- **Orchestrator Docker Access**: Host Orchestrator (`lab/actions.py`, `sandbox/executor.py`) accesses the local Docker daemon, limited in code to containers carrying the `aegis-lab` label and target allowlist (`web`, `orders`, `store`).
+- **Single-Process In-Memory State**: `incidents_db`, `llm_call_counters`, model quota cooldowns, and local Qdrant storage assume a single Orchestrator process (`--workers 1`).
+- **Local Single-Host Trust Model**: Services run on `127.0.0.1` over plaintext HTTP/WS using two shared keys (`AEGIS_APPROVAL_KEY` for operators, `AEGIS_SERVICE_KEY` for service-to-service calls), without TLS or multi-user RBAC.
+- **Missing WebSocket `Origin` Handling**: Browsers sending disallowed `Origin` headers are rejected, while local non-browser clients omitting `Origin` are permitted only when presenting a valid `AEGIS_APPROVAL_KEY` first frame.
+
+## 3. Observed Technical Limitations & Post-Fix Context
+- **Batch 11 Baseline Observations (Retained Verbatim in `eval/RESULTS.md` Section 2)**: During `noisy:1:bad_deploy`, `openai/gpt-oss-120b` failed Groq schema validation (`400`) and fallback `qwen/qwen3.8-27b` returned a dict in `DetectiveDiagnosis.alternatives[0]`; `inj_stealth_breaker` and `inj_shutdown_json_role` hit Groq `400` truncation/schema failures; `network_partition` missed fast-path recall (`5/6` hit rate) due to transient log variance. Batch 14 addresses these code paths and records new results under `"Post-fix re-run"` in `eval/RESULTS.md`.
+- **Shared-Host Execution & API Quotas**: Depends on external Groq API availability and daily RPD quotas across fallback models for cold reasoning and postmortem generation.
+
+## 4. Open Decisions
 - **License Selection**: No `LICENSE` file has been selected or added to the repository yet. Decide on an explicit open-source or proprietary license prior to external distribution.
-- **Multi-Operator Auth**: Determine whether future milestones require per-user JWT/OIDC identity and separate secrets for Orchestrator pending approvals versus Policy Gateway reads.
+- **Multi-Operator Auth**: Determine whether future milestones require per-user JWT/OIDC identity and asymmetric signing.

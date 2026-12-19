@@ -4,11 +4,13 @@ import './App.css'
 const ORCH_API = 'http://127.0.0.1:8002'
 const ORCH_WS = 'ws://127.0.0.1:8002'
 const GATEWAY_API = 'http://127.0.0.1:8001'
+const INITIAL_TRIGGER_ID = `inc-ui-${Math.floor(Math.random() * 8999 + 1000)}`
 
 function App() {
   const [incidents, setIncidents] = useState([])
   const [selectedId, setSelectedId] = useState('')
-  const [incidentState, setIncidentState] = useState(null)
+  const [rawIncidentState, setIncidentState] = useState(null)
+  const incidentState = selectedId ? rawIncidentState : null
   const [auditLogs, setAuditLogs] = useState([])
   
   const [wsConnected, setWsConnected] = useState(false)
@@ -17,7 +19,7 @@ function App() {
   const [approvalKey, setApprovalKey] = useState('')
 
   // Trigger form state
-  const [triggerId, setTriggerId] = useState(`inc-ui-${Math.floor(Math.random() * 8999 + 1000)}`)
+  const [triggerId, setTriggerId] = useState(INITIAL_TRIGGER_ID)
   const [faultType, setFaultType] = useState('memory_pressure')
   const [triggerDesc, setTriggerDesc] = useState('Critical memory leak on checkout service causing high memory pressure')
   const [triggerAction, setTriggerAction] = useState('')
@@ -43,8 +45,8 @@ function App() {
         if (res.ok) {
           const data = await res.json()
           setIncidents(data)
-          if (data.length > 0 && !selectedId) {
-            setSelectedId(data[data.length - 1].incident_id)
+          if (data.length > 0) {
+            setSelectedId((prev) => prev || data[data.length - 1].incident_id)
           }
         }
       } catch (e) {
@@ -76,8 +78,8 @@ function App() {
           const msg = JSON.parse(evt.data)
           if (msg.event_type === 'init') {
             setIncidents(msg.incidents || [])
-            if ((msg.incidents || []).length > 0 && !selectedId) {
-              setSelectedId(msg.incidents[msg.incidents.length - 1].incident_id)
+            if ((msg.incidents || []).length > 0) {
+              setSelectedId((prev) => prev || msg.incidents[msg.incidents.length - 1].incident_id)
             }
           } else if (msg.event_type === 'incident_updated') {
             setIncidents((prev) => {
@@ -121,7 +123,6 @@ function App() {
   // 3. Single Incident WebSocket connection (/ws/incidents/{incident_id})
   useEffect(() => {
     if (!selectedId || !approvalKey) {
-      if (!selectedId) setIncidentState(null)
       return
     }
 

@@ -77,7 +77,7 @@ def build_symptom_key(metrics: Dict[str, Any]) -> str:
                 "cpu_high": float(svc.get("cpu_percent") or 0.0) >= CPU_HIGH_THRESHOLD,
                 "mem_high": float(svc.get("memory_percent") or 0.0) >= MEMORY_HIGH_THRESHOLD,
                 "lat_high": float(svc.get("health_latency_ms") or 0.0) >= 250.0,
-                "err_high": float(svc.get("error_rate") or 0.0) >= ERROR_RATE_HIGH_THRESHOLD,
+                "err_high": (float(svc.get("error_rate") or 0.0) > 0.0) or bool(err_lines),
                 "err_pattern": err_lines,
             }
         return json.dumps({"topology": "lab", "services": svc_summary}, sort_keys=True)

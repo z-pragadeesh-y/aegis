@@ -63,17 +63,39 @@ def main() -> int:
     npm_exe = "npm.cmd" if os.name == "nt" else "npm"
     hdrs = {"X-Aegis-Key": key}
     svc_hdrs = {"X-Aegis-Key": svc_key}
+    stopping = False
+
+    def _terminate_tree(name: str, proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        print(f"[STOP] {name} (pid={proc.pid})")
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                proc.terminate()
 
     def _shutdown(*_args) -> None:
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
         for name, proc in reversed(procs):
-            if proc.poll() is None:
-                print(f"[STOP] {name} (pid={proc.pid})")
-                proc.terminate()
+            _terminate_tree(name, proc)
         for _, proc in reversed(procs):
             try:
                 proc.wait(timeout=5)
             except Exception:
-                proc.kill()
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
@@ -85,11 +107,14 @@ def main() -> int:
         ]
         if target_mode == "sim":
             cmds.append(("Target System API (8003)", [py, "-m", "uvicorn", "target_system.api:app", "--host", "127.0.0.1", "--port", "8003"], ROOT_DIR))
-        cmds.append(("Mission Control Dashboard (5173)", [npm_exe, "run", "dev"], ROOT_DIR / "dashboard"))
+        cmds.append(("Mission Control Dashboard (5173)", [npm_exe, "run", "dev", "--", "--host", "127.0.0.1"], ROOT_DIR / "dashboard"))
 
+        popen_kwargs: dict = {}
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
         for name, cmd, cwd in cmds:
             print(f"[START] {name}: {' '.join(cmd)}")
-            procs.append((name, subprocess.Popen(cmd, cwd=str(cwd))))
+            procs.append((name, subprocess.Popen(cmd, cwd=str(cwd), **popen_kwargs)))
 
         ok = True
         ok &= _wait_ready("Policy Gateway", "http://127.0.0.1:8001/audit-log/verify", headers=hdrs)

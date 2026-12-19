@@ -26,7 +26,7 @@ Startup crash during executing_action / verifying / communicating ---> interrupt
 
 - **Cold full reasoning (`3` LLM calls)**: Detective (`1`) -> Remediator (`1`) -> Policy Gateway `/evaluate` -> `awaiting_approval` -> human confirm -> Execution -> deterministic Verifier (`0` LLM calls by default; `AEGIS_VERIFIER_LLM=1` enables optional summary LLM call) -> Communicator postmortem (`1`) -> `memory_remember` -> `done`.
 - **Memory fast-path (`1` LLM call)**: Memory Engine recalls exact `symptom_key` + cosine `>= 0.80` + `failure_count == 0`, bypassing Detective (`0`) and Remediator (`0`), still passing through Policy Gateway (`8001`), human confirmation if `needs-approval`, Execution, deterministic Verifier (`0`), and Communicator (`1`).
-- **Low-confidence / failed verification safety**: Fabricated Detective evidence citations are dropped in code (`agents/detective.py`); zero verified evidence forces `confidence="low"` and `needs_human_review=True`, preventing memory writes. On `DockerTarget`, failed reversible actions (`trigger_circuit_breaker`, `throttle_process`, `reroute_traffic`, `rollback_deploy`) that worsen health/error metrics trigger automatic snapshot rollback (`outcome="rolled_back"`).
+- **Low-confidence / failed verification safety**: Fabricated Detective evidence citations are dropped in code (`agents/detective.py`); an incident with no verified evidence is forced to `confidence="low"` and `needs_human_review=True`, preventing memory writes. On `DockerTarget`, failed reversible actions (`trigger_circuit_breaker`, `throttle_process`, `reroute_traffic`, `rollback_deploy`) that worsen health/error metrics trigger automatic snapshot rollback (`outcome="rolled_back"`, verified in `tests/test_docker_remediation.py`).
 
 ---
 
@@ -35,6 +35,6 @@ Startup crash during executing_action / verifying / communicating ---> interrupt
 - **Orchestrator DB (`orchestrator/store.py`)**:
   - `incidents`: serialized telemetry, diagnosis, proposed action, verdict, verification, postmortem, `interrupted_from`, `status`.
   - `event_log`: timestamped append-only entries committed atomically with incident state transitions (`save_state_with_event`).
-  - `approvals`: server-side `token`, `expires_at`, `status` (`pending` / `used` / `expired`).
+  - `approvals`: server-side `token` (while `pending`, purged to `''` upon `used`/`expired`/terminal states), `expires_at`, `status` (`pending` / `used` / `expired` / `failed`).
   - `executions`: `idempotency_key` (`UNIQUE`, formatted `{incident_id}:{action_type}:{target}`) preventing duplicate execution across crashes or concurrent confirms.
 - **Restart recovery (`recover_state_on_startup`)**: expires elapsed pending approvals cleanly (`status='expired'`), moves any in-flight `executing_action` / `remediating` / `verifying` / `communicating` records to `status='interrupted'` (recording `interrupted_from` and re-observing telemetry without re-executing), and preserves valid `awaiting_approval` incidents for confirmation.

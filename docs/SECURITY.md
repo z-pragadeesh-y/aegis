@@ -3,16 +3,18 @@
 ## 1. Security Controls Implemented & Tested
 
 ### Control-Plane & Read Authentication
-- Mutating endpoints (`POST /incidents`, `POST /incidents/{id}/confirm`, Policy Gateway `POST /confirm/{token}`, Target System `/inject-fault`, `/reset`) and read endpoints (`GET /incidents`, `GET /incidents/{id}`, `GET /audit-log`, `GET /audit-log/verify`) require `X-Aegis-Key` checked with `hmac.compare_digest`.
-- Unset `AEGIS_APPROVAL_KEY` fails closed with HTTP `401`.
-- Both WebSockets (`/ws/incidents`, `/ws/incidents/{id}`) check the `Origin` header (`http://localhost:5173`, `http://127.0.0.1:5173`), reject URL query keys (`close 1008`), and require `{"x_aegis_key": "..."}` as the first frame before sending incident state or subscribing.
+- Authentication is split into two distinct shared keys checked with `hmac.compare_digest` via `X-Aegis-Key`:
+  - **Operator key (`AEGIS_APPROVAL_KEY`)**: required on Orchestrator control/read endpoints (`POST /incidents`, `POST /incidents/{id}/confirm`, `POST /target/faults/{fault}`, `POST /target/reset`, `GET /incidents`, `GET /incidents/{id}`, `GET /llm-call-counters`), Gateway confirmation/audit endpoints (`POST /confirm/{token}`, `GET /audit-log`, `GET /audit-log/verify`), and both WebSockets.
+  - **Service-to-service key (`AEGIS_SERVICE_KEY`)**: required on Gateway `POST /evaluate` and all `target_system` simulator endpoints (`POST /faults/{fault}`, `POST /reset`, `GET /metrics/{id}`).
+- Unset or empty `AEGIS_APPROVAL_KEY` / `AEGIS_SERVICE_KEY` fail closed with HTTP `401`.
+- Both WebSockets (`/ws/incidents`, `/ws/incidents/{id}`) check the `Origin` header (`http://localhost:5173`, `http://127.0.0.1:5173`; missing `Origin` allowed only with valid key), reject URL query keys (`close 1008`), and require `{"x_aegis_key": "..."}` as the first frame before sending incident state or subscribing.
 - CORS across all three FastAPI services allows only local dashboard origins (`localhost:5173`, `127.0.0.1:5173`).
 
 ### Approval Token Handling & Replay Protection
-- Raw UUID approval tokens are kept server-side inside Orchestrator SQLite `approvals` and excluded from REST responses, WebSocket payloads, and `event_log` entries.
+- Raw UUID approval tokens are kept server-side inside Orchestrator SQLite `approvals` only while `pending`, and are excluded from REST responses, WebSocket payloads, and `event_log` entries. Once an approval reaches a terminal state (`used`, `expired`, `failed`, or terminal incident completion), raw token text is purged from `approvals` (`token = ''`) while keeping status metadata.
 - Policy Gateway stores only the SHA-256 hash (`hash_token`) in `gateway_tokens` and `audit_log`.
 - Orchestrator claims `pending` approvals under an atomic SQLite `BEGIN IMMEDIATE` transaction (`claim_pending_approval_and_transition`) before spawning the execution thread; concurrent or repeat confirmations return `409`. Gateway marks `used=1` atomically and enforces `expires_at` TTL (`120s` default).
-- Execution records claim a `UNIQUE` DB `idempotency_key` (`{incident_id}:{action_type}:{target}`) so duplicate execution cannot occur across concurrent calls or restarts.
+- Execution records claim a `UNIQUE` DB `idempotency_key` (`{incident_id}:{action_type}:{target}`), blocking duplicate execution at the database layer across concurrent calls or restarts.
 
 ### Policy Enforcement & Tamper-Evident Audit Log
 - `policy_gateway/rules.yaml` is loaded via `yaml.safe_load` and statically validated at startup; malformed rules prevent startup, evaluation errors fail closed (`deny`), and unknown actions/targets default to `deny`.
@@ -26,10 +28,12 @@
 
 ---
 
-## 2. Explicit Non-Guarantees & Scope Boundaries (What Is NOT Protected)
+## 2. Explicit Non-Guarantees & Accepted Risks
 
-- **Single-Host Local Trust Boundary**: Orchestrator, Policy Gateway, Dashboard, and Docker Lab run on `127.0.0.1` over plain HTTP/WS without TLS, OIDC/mTLS, multi-user RBAC, or per-operator attribution. Any local user or process with the shared `AEGIS_APPROVAL_KEY` holds full confirm and reset privileges.
-- **Host Docker Socket Privilege**: `lab/actions.py` and `sandbox/executor.py` run in the host Orchestrator process with Docker daemon access. Compromise of the host Python process implies host-level container control.
-- **Pending Token At-Rest Storage**: While Gateway hashes tokens (`SHA-256`), Orchestrator stores active pending tokens in local SQLite (`approvals.token`) so it can forward the token to Gateway upon human confirmation. An attacker with local filesystem read access to `audit_log/aegis_orchestrator.db` could extract pending pre-expiry tokens if they also hold `AEGIS_APPROVAL_KEY`.
-- **LLM Prompt Injection Is Probabilistic**: Sanitization + schema validation + Policy Gateway blocked `8/8` harmful outcomes (`0/8` model fooled) in the Batch 11 live test, and two payloads caused Groq `400` fail-closed errors rather than policy bypasses. That is defense-in-depth, not formal immunity against arbitrary unseen adversarial text.
+- **Local Single-Host Trust Boundary**: Orchestrator, Policy Gateway, Dashboard, and Docker Lab run on `127.0.0.1` over plain HTTP/WS without TLS, OIDC/mTLS, multi-user RBAC, or per-operator attribution. Any local user or process with `AEGIS_APPROVAL_KEY` holds operator confirm/reset privileges, and any holder of `AEGIS_SERVICE_KEY` can evaluate policies or mutate `target_system`.
+- **Host Docker Access Scoped by Allowlist**: `lab/actions.py` and `sandbox/executor.py` run in the host Orchestrator process with Docker daemon access, restricted in application code by the `aegis-lab` container label filter and the `("web", "orders", "store")` target allowlist (`loadgen` and unknown containers rejected). Compromise of the host Python process still implies Docker control.
+- **Single-Process In-Memory Caches & SQLite State**: `incidents_db`, `llm_call_counters`, model daily-quota cooldowns, and local embedded Qdrant handles live in single-process memory (`--workers 1`). Multi-worker horizontal scaling is not supported without externalizing those structures.
+- **Missing `Origin` on WebSockets**: Non-browser/headless clients connecting without an `Origin` header are permitted if and only if they authenticate with a valid `AEGIS_APPROVAL_KEY` in the first WebSocket frame (`Origin` headers from untrusted domains are still rejected).
+- **Pre-Expiry Token Storage**: While Gateway hashes tokens (`SHA-256`) and Orchestrator purges raw tokens once an approval leaves `pending` (`used`/`expired`/`failed`), active pre-expiry pending tokens reside briefly in local SQLite `approvals.token`.
+- **Probabilistic LLM Injection Defense**: Sanitization, schema validation, and Policy Gateway blocked `8/8` harmful outcomes in the Batch 11 live test (`0/8` model fooled; `2/8` failed closed on LLM schema/truncation errors before Remediator proposed). That is defense-in-depth, not formal immunity against arbitrary unseen adversarial text.
 - **Synthetic Target Workload**: Lab services are Python FastAPI test containers, not multi-node production databases or StatefulSets.

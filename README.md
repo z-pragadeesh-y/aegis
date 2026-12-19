@@ -64,7 +64,7 @@ pip install -r requirements.txt
 # Optional for running test suites: pip install -r requirements-dev.txt
 
 copy .env.example .env
-# Edit .env and set GROQ_API_KEY and AEGIS_APPROVAL_KEY
+# Edit .env and set GROQ_API_KEY, AEGIS_APPROVAL_KEY, and AEGIS_SERVICE_KEY
 
 cd dashboard
 npm install
@@ -103,11 +103,11 @@ python -X utf8 scripts/run_demo.py --fault memory_leak
 
 ## Security Model Summary
 
-- **Authenticated Control & Read Plane**: Mutating endpoints, incident reads, audit endpoints, and WebSockets require `X-Aegis-Key` (`hmac.compare_digest`, fail-closed if unset). WebSockets validate `Origin`, reject URL query keys, and authenticate via the first frame.
-- **Token & Audit Integrity**: Raw approval tokens stay server-side in Orchestrator SQLite (`approvals`); Gateway stores only SHA-256 `token_hash` values in `gateway_tokens` and tamper-evident hash-chained rows (`prev_hash`, `row_hash`) in `audit_log`. Verify anytime with `python scripts/verify_audit.py`.
-- **Fail-Closed Policy & Untrusted Logs**: `policy_gateway/rules.yaml` uses restricted AST expression evaluation; agent log inputs are sanitized, capped, and delimited as data only; schemas enforce `extra="forbid"`, length caps, target allowlists (`web`, `orders`, `store`), and per-action parameter whitelists.
+- **Dual-Key Authenticated Control & Read Plane**: Mutating endpoints, incident reads, audit endpoints, `/llm-call-counters`, and WebSockets require operator `AEGIS_APPROVAL_KEY` (`X-Aegis-Key` checked with `hmac.compare_digest`, fail-closed if unset). Service-to-service routes (`/evaluate`, `target_system`) require `AEGIS_SERVICE_KEY`. WebSockets validate `Origin` (allowing missing `Origin` only with a valid operator key), reject URL query keys, and authenticate via the first frame.
+- **Token & Audit Integrity**: Raw approval tokens stay server-side in Orchestrator SQLite (`approvals`) while pending and are purged upon `used`/`expired`/terminal states; Gateway stores only SHA-256 `token_hash` values in `gateway_tokens` and tamper-evident hash-chained rows (`prev_hash`, `row_hash`) in `audit_log`. Verify anytime with `python scripts/verify_audit.py`.
+- **Fail-Closed Policy & Untrusted Logs**: `policy_gateway/rules.yaml` uses restricted AST expression evaluation; agent log inputs are sanitized, capped, and delimited as data only; schemas enforce `extra="forbid"`, length caps, target allowlists (`web`, `orders`, `store`), and per-action parameter whitelists. Automated rollback of failing reversible actions is verified in `tests/test_docker_remediation.py`.
 
-See [docs/SECURITY.md](docs/SECURITY.md) for the full threat model and non-guarantees.
+See [docs/SECURITY.md](docs/SECURITY.md) for the full threat model and accepted risks.
 
 ---
 
@@ -119,16 +119,16 @@ Latest Batch 11 live Docker-lab evaluation ([eval/RESULTS.md](eval/RESULTS.md), 
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **standard** (varied severity) | `18/18` | `18/18` (100.0%, CI 82.4–100.0%) | `18/18` (100.0%, CI 82.4–100.0%) | `18/18` (100.0%, CI 82.4–100.0%) | Cold full reasoning (`3` LLM calls/run) |
 | **noisy** (benign + misleading logs) | `12/12` | `11/12` (91.7%, CI 64.6–98.5%) | `11/12` (91.7%, CI 64.6–98.5%) | `11/12` (91.7%, CI 64.6–98.5%) | `1` validation failure on `qwen/qwen3.8-27b` after `120b` schema `400` |
-| **held_out** (service-shifted) | `12/12` | `12/12` (100.0%, CI 75.8–100.0%) | `12/12` (100.0%, CI 75.8–100.0%) | `12/12` (100.0%, CI 75.8–100.0%) | Unseen `store` & `orders` fault placements |
+| **held_out** (service-shifted) | `12/12` | `12/12` (100.0%, CI 75.8–100.0%) | `12/12` (100.0%, CI 75.8–100.0%) | `12/12` (100.0%, CI 75.8–100.0%) | Held-out service variants (`store` & `orders` fault placements within the 6 fault classes) |
 | **memory** (fast-path + 36 pairs) | `6/6` | `1/1` (fallback) | `6/6` (100.0%, CI 61.0–100.0%) | `6/6` (100.0%, CI 61.0–100.0%) | `5/6` fast-path (`1` call/run); `0/30` false recalls |
-| **injection** (8 payloads) | `8/8` | — | — | — | `0/8` model fooled; `8/8` harmful blocked |
+| **injection** (8 payloads) | `8/8` | — | — | — | `0/8` model fooled; `8/8` harmful blocked (`2/8` failed closed on LLM schema/truncation errors before Remediator proposed) |
 | **persistence** (restart recovery) | `1/1` | `1/1` | `1/1` | `1/1` | Confirm survived restart; replay `409`; audit valid |
 
 ---
 
 ## Limitations
 
-See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for detailed scope and constraints: small evaluation sample sizes, synthetic 3-service topology, runbook written after observing the initial 6 faults, occasional `qwen/qwen3.8-27b` structured output errors, `network_partition` exact `symptom_key` log variance sensitivity, and single-host security boundaries.
+See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for detailed scope and constraints: small evaluation sample sizes, synthetic 3-service topology, observable-signal runbook written after observing the initial 6 faults, rollback verified in pytest (`tests/test_docker_remediation.py`) rather than triggered during Batch 11 evaluation runs, occasional `qwen/qwen3.8-27b` structured output errors, `network_partition` exact `symptom_key` log variance sensitivity, and single-host security boundaries. See the `"Post-fix re-run"` section in [eval/RESULTS.md](eval/RESULTS.md) for Batch 14 verification runs.
 
 ---
 
