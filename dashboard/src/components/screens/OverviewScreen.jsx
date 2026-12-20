@@ -403,7 +403,7 @@ export function OverviewScreen({
                   onChange={(e) => setTargetService(e.target.value)}
                   disabled={!approvalKey || targetMode !== 'docker'}
                 >
-                  <option value="">default fault target</option>
+                  <option value="">Default</option>
                   {CORE_SERVICES.map((svc) => (
                     <option key={svc} value={svc}>
                       {svc}

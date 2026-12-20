@@ -372,7 +372,7 @@ def execute_remediation_and_verify(state: IncidentState, start_time: Optional[fl
             max_line_len=240,
             strip_incident_id=state.incident_id,
         )
-        postmortem_text = generate_postmortem(sanitized_events)
+        postmortem_text = generate_postmortem(sanitized_events).replace("[INCIDENT_ID]", state.incident_id)
         comm_model = get_last_model_used() or "unknown"
         state.postmortem = postmortem_text
         log_event(state, f"Communicator postmortem generated (model={comm_model}): {postmortem_text[:60]}...")

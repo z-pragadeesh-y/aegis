@@ -33,7 +33,7 @@ function edgeStatus(fromSvc, toSvc, servicesMap) {
   const failing = dstHealth !== 'healthy' || mentionsTargetFail
   return {
     failing,
-    label: failing ? `${toSvc} error / unreachable` : 'HTTP OK',
+    label: failing ? 'errors' : 'HTTP OK',
   }
 }
 

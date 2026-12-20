@@ -152,7 +152,7 @@ function DetectivePanel({ state }) {
     )
   }
   const evidence = Array.isArray(d.evidence) ? d.evidence : []
-  const affected = Array.isArray(d.affected_services) ? d.affected_services : []
+  const affected = (Array.isArray(d.affected_services) ? d.affected_services : []).filter((s) => s !== d.root_cause_service)
   const alternatives = Array.isArray(d.alternatives) ? d.alternatives : []
 
   return (
