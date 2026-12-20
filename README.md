@@ -1,5 +1,7 @@
 # Aegis - AI Incident Response with Human-Approved Remediation
 
+[![CI](https://github.com/z-pragadeesh-y/aegis/actions/workflows/ci.yml/badge.svg)](https://github.com/z-pragadeesh-y/aegis/actions/workflows/ci.yml)
+
 Aegis is a single-host incident-response prototype. A team of LLM agents diagnoses faults in a small Docker lab (web, orders, store), proposes a fix, and waits for a human to approve it. A fail-closed policy gateway checks every action, health probes verify the recovery, and verified fixes are remembered in Qdrant. State is stored in SQLite with a hash-chained audit log, and a React dashboard shows it all live.
 
 ---
