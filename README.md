@@ -169,7 +169,7 @@ aegis/
 ├── scripts/           # Operator tools: start_all.py, run_demo.py, verify_audit.py
 ├── eval/              # Evaluation rubric, resumable harness, raw JSONL results & RESULTS.md
 ├── tests/             # Pytest suite covering policy, auth, safety, persistence, agents, lab
-└── docs/              # ARCHITECTURE.md, SECURITY.md, EVALUATION.md, LIMITATIONS.md, PRD docx
+└── docs/              # ARCHITECTURE.md, SECURITY.md, EVALUATION.md, LIMITATIONS.md
 ```
 
 ## License

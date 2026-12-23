@@ -19,5 +19,5 @@
 - **Shared-Host Execution & API Quotas**: Depends on external Groq API availability and daily RPD quotas across fallback models for cold reasoning and postmortem generation.
 
 ## 4. Open Decisions
-- **License Selection**: No `LICENSE` file has been selected or added to the repository yet. Decide on an explicit open-source or proprietary license prior to external distribution.
+- **License (Resolved)**: Licensed under the MIT License ([LICENSE](../LICENSE)).
 - **Multi-Operator Auth**: Determine whether future milestones require per-user JWT/OIDC identity and asymmetric signing.
